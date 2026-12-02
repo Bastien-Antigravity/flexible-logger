@@ -317,3 +317,41 @@ func TestProfile_AppNamePropagation(t *testing.T) {
 		t.Error("Timed out waiting for handshake with app name")
 	}
 }
+
+func TestStandardLogger_ColdBootDoesNotBlockWhenLogServerOffline(t *testing.T) {
+	t.Setenv("LOG_DIR", t.TempDir())
+	probeLoopback(t)
+
+	// Allocate and immediately close a port so dial fails with ECONNREFUSED
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("Loopback socket listen not permitted: %v", err)
+	}
+	parts := strings.Split(ln.Addr().String(), ":")
+	ip, closedPort := parts[0], parts[1]
+	_ = ln.Close()
+
+	configData := &core.Config{
+		Common: core.CommonConfig{PublicIP: ip},
+		Capabilities: map[string]interface{}{
+			"log_server": map[string]interface{}{
+				"ip":   ip,
+				"port": closedPort,
+			},
+		},
+	}
+	cfg := &distributed_config.Config{Config: configData}
+
+	start := time.Now()
+	logger := NewStandardLogger("watchdog-cold-boot-test", cfg, false)
+	elapsed := time.Since(start)
+	if logger == nil {
+		t.Fatal("Expected non-nil StandardLogger")
+	}
+	defer logger.Close()
+
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("Expected non-blocking cold boot (<200ms) when log-server is offline, took %v", elapsed)
+	}
+	logger.Info("Cold boot log message while log-server is offline")
+}

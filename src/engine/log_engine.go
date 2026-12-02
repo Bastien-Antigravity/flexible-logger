@@ -119,6 +119,17 @@ func (l *LogEngine) getSamplingRate() float64 {
 }
 
 // -----------------------------------------------------------------------------
+// Flush drains buffered entries through the underlying sink without closing the engine.
+func (l *LogEngine) Flush() error {
+	if l.Sink != nil {
+		if flusher, ok := l.Sink.(interfaces.Flusher); ok {
+			return flusher.Flush()
+		}
+	}
+	return nil
+}
+
+// -----------------------------------------------------------------------------
 func (l *LogEngine) Close() {
 	l.closeOnce.Do(func() {
 		if l.Sink != nil {

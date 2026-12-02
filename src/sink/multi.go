@@ -78,6 +78,24 @@ func (ms *MultiSink) Write(entry *models.LogEntry) error {
 
 // -----------------------------------------------------------------------------
 
+// Flush flushes all child sinks that implement interfaces.Flusher.
+func (ms *MultiSink) Flush() error {
+	var errs []string
+	for _, s := range ms.sinks {
+		if flusher, ok := s.(interfaces.Flusher); ok {
+			if err := flusher.Flush(); err != nil {
+				errs = append(errs, err.Error())
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("multisink flush errors: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+
 func (ms *MultiSink) Close() error {
 	var err error
 	ms.closeOnce.Do(func() {

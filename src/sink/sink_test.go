@@ -14,6 +14,9 @@ package sink
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -497,5 +500,64 @@ func TestAsyncSink_ThrottledDropAlert_PreventsTelegramStorm(t *testing.T) {
 	lastMsg := notif.Last()
 	if lastMsg == nil || len(lastMsg.Tags) == 0 || lastMsg.Tags[0] != "telegram" {
 		t.Errorf("Expected Telegram tag on drop alert, got %+v", lastMsg)
+	}
+}
+
+func TestAsyncSink_Flush_DrainsWithoutClosing(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "flush_test.log")
+	rfw, err := NewRollingFileWriter(logPath, 1024*1024, 3)
+	if err != nil {
+		t.Fatalf("NewRollingFileWriter failed: %v", err)
+	}
+
+	ws := NewWriterSink(rfw, &MockSerializer{
+		SerializeFunc: func(entry *models.LogEntry) ([]byte, error) {
+			return []byte(entry.Message + "\n"), nil
+		},
+	})
+	asyncSink := NewAsyncSink(ws, 128)
+	defer func() { _ = asyncSink.Close() }()
+
+	const firstWave = 50
+	for i := 0; i < firstWave; i++ {
+		entry := models.EntryPool.Get().(*models.LogEntry)
+		entry.Reset()
+		entry.Message = fmt.Sprintf("flush-entry-%02d", i)
+		if err := asyncSink.Write(entry); err != nil {
+			t.Fatalf("Write %d failed: %v", i, err)
+		}
+	}
+
+	// Flush must synchronously drain all 50 entries to disk without closing the sink
+	if err := asyncSink.Flush(); err != nil {
+		t.Fatalf("AsyncSink.Flush failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != firstWave {
+		t.Fatalf("Expected %d flushed lines on disk, got %d", firstWave, len(lines))
+	}
+
+	// Sink must remain open and accept subsequent writes
+	afterEntry := models.EntryPool.Get().(*models.LogEntry)
+	afterEntry.Reset()
+	afterEntry.Message = "post-flush-entry"
+	if err := asyncSink.Write(afterEntry); err != nil {
+		t.Fatalf("Expected AsyncSink to stay open after Flush, got error: %v", err)
+	}
+	if err := asyncSink.Flush(); err != nil {
+		t.Fatalf("Second AsyncSink.Flush failed: %v", err)
+	}
+
+	rawAfter, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("ReadFile after second flush failed: %v", err)
+	}
+	if !strings.Contains(string(rawAfter), "post-flush-entry") {
+		t.Fatalf("Expected post-flush-entry on disk after second Flush")
 	}
 }

@@ -25,3 +25,11 @@ type Sink interface {
 	// Close closes the sink.
 	Close() error
 }
+
+// -----------------------------------------------------------------------------
+// Flusher is an optional interface implemented by sinks and loggers that buffer
+// entries in memory or OS page cache and support non-destructive flushing.
+type Flusher interface {
+	// Flush drains queued entries and flushes downstream buffers without closing.
+	Flush() error
+}

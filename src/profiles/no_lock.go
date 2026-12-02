@@ -54,20 +54,20 @@ func NewNoLockLogger(name string, config *distributed_config.Config, useLocalNot
 		fmt.Fprintf(os.Stderr, "NoLockLogger: Failed to open log file %s: %v, continuing without file sink\n", logPath, err)
 	}
 
-	// 3. Network (Async)
+	// 3. Network (Async - non-blocking cold boot)
 	var networkSink *sink.AsyncSink
 	if lsCap, ok := resolveServerCap(config, "log_server"); ok {
 		nm := conn_manager.NewPerformanceStrategy(nil)
 		nm.OnError = func(attempt int, err error, source string, msg string) {
 			error_handler.ReportInternalError(name, source, err, msg)
 		}
-		conn, err := nm.ConnectWithRetry(&lsCap.IP, &lsCap.Port, publicIPPtr(config), "tcp-hello:"+name)
-		if err == nil {
+		conn := nm.Connect(&lsCap.IP, &lsCap.Port, publicIPPtr(config), "tcp-hello:"+name, conn_manager.ModeNonBlocking)
+		if conn != nil {
 			ns := sink.NewWriterSink(conn, serializers.NewCapnpSerializer())
 			networkSink = sink.NewAsyncSink(ns, 8192)
 			sinks = append(sinks, networkSink)
 		} else {
-			fmt.Fprintf(os.Stderr, "NoLockLogger: Failed to connect to log server: %v\n", err)
+			fmt.Fprintf(os.Stderr, "NoLockLogger: Failed to initialize log server connection\n")
 		}
 	} else {
 		fmt.Fprintf(os.Stderr, "NoLockLogger: Logger configuration missing for log_server, running local-only\n")

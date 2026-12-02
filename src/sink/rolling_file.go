@@ -156,6 +156,19 @@ func (w *RollingFileWriter) rotate() error {
 
 // -----------------------------------------------------------------------------
 
+// Flush syncs buffered OS writes for the active log file to disk without closing it.
+func (w *RollingFileWriter) Flush() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed || w.file == nil {
+		return nil
+	}
+	return w.file.Sync()
+}
+
+// -----------------------------------------------------------------------------
+
 // Close closes the underlying file handle.
 func (w *RollingFileWriter) Close() error {
 	w.mu.Lock()

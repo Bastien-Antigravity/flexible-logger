@@ -50,14 +50,14 @@ func NewStandardLogger(name string, config *distributed_config.Config, useLocalN
 		fmt.Fprintf(os.Stderr, "StandardLogger: Failed to open log file %s: %v, falling back to console only\n", logPath, err)
 	}
 
-	// 3. Network (Async)
+	// 3. Network (Async - non-blocking cold boot so supervisors can start before log-server)
 	var networkSink *sink.AsyncSink
 	if lsCap, ok := resolveServerCap(config, "log_server"); ok {
-		nm := conn_manager.NewStandardStrategy(nil)
+		nm := conn_manager.NewPerformanceStrategy(nil)
 		nm.OnError = func(attempt int, err error, source string, msg string) {
 			error_handler.ReportInternalError(name, source, err, msg)
 		}
-		conn := nm.Connect(&lsCap.IP, &lsCap.Port, publicIPPtr(config), "tcp-hello:"+name, conn_manager.ModeIndefinite)
+		conn := nm.Connect(&lsCap.IP, &lsCap.Port, publicIPPtr(config), "tcp-hello:"+name, conn_manager.ModeNonBlocking)
 		if conn != nil {
 			ns := sink.NewWriterSink(conn, serializers.NewCapnpSerializer())
 			networkSink = sink.NewAsyncSink(ns, 4096)

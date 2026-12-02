@@ -37,6 +37,16 @@ func (nl *NotifLoggerWrapper) SetLocalNotifQueue(notifChan chan *models.NotifMes
 
 // -----------------------------------------------------------------------------
 
+// Flush drains buffered entries on the underlying logger without closing it.
+func (nl *NotifLoggerWrapper) Flush() error {
+	if flusher, ok := nl.Logger.(interfaces.Flusher); ok {
+		return flusher.Flush()
+	}
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+
 // Unwrap returns the underlying Logger instance.
 func (nl *NotifLoggerWrapper) Unwrap() any {
 	return nl.Logger

@@ -35,10 +35,16 @@ import (
 var ErrBufferFull = errors.New("buffer full, log dropped")
 
 // -----------------------------------------------------------------------------
+type asyncItem struct {
+	entry     *models.LogEntry
+	flushDone chan struct{}
+}
+
 // AsyncSink wraps another sink and writes asynchronously using a buffered channel.
 type AsyncSink struct {
 	next              interfaces.Sink
-	buffer            chan *models.LogEntry
+	buffer            chan asyncItem
+	closing           chan struct{}
 	wg                sync.WaitGroup
 	bufferSize        int
 	drainTimeout      time.Duration
@@ -58,7 +64,8 @@ type AsyncSink struct {
 func NewAsyncSink(next interfaces.Sink, bufferSize int) *AsyncSink {
 	s := &AsyncSink{
 		next:         next,
-		buffer:       make(chan *models.LogEntry, bufferSize),
+		buffer:       make(chan asyncItem, bufferSize),
+		closing:      make(chan struct{}),
 		bufferSize:   bufferSize,
 		drainTimeout: 2 * time.Second,
 	}
@@ -113,7 +120,22 @@ func (s *AsyncSink) SetDrainTimeout(timeout time.Duration) {
 
 func (s *AsyncSink) worker() {
 	defer s.wg.Done()
-	for entry := range s.buffer {
+	for item := range s.buffer {
+		if item.flushDone != nil {
+			if flusher, ok := s.next.(interfaces.Flusher); ok {
+				if err := flusher.Flush(); err != nil {
+					error_handler.ReportInternalError(s.serviceName, "AsyncSink.Flush", err, "")
+				}
+			}
+			close(item.flushDone)
+			continue
+		}
+
+		entry := item.entry
+		if entry == nil {
+			continue
+		}
+
 		// Retain the entry so it is not recycled back into the pool
 		// by s.next.Write's deferred Release() while we are still processing it.
 		entry.Retain()
@@ -154,7 +176,7 @@ func (s *AsyncSink) Write(entry *models.LogEntry) error {
 	}
 
 	select {
-	case s.buffer <- entry:
+	case s.buffer <- asyncItem{entry: entry}:
 		return nil
 	default:
 		total := s.droppedCount.Add(1)
@@ -162,6 +184,46 @@ func (s *AsyncSink) Write(entry *models.LogEntry) error {
 		entry.Release() // Drop = Release ownership
 		s.maybeTriggerDropAlert(total, loggerName)
 		return ErrBufferFull
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Flush waits for all previously queued log entries to be processed and flushed
+// downstream without closing the sink.
+func (s *AsyncSink) Flush() error {
+	done := make(chan struct{})
+
+	s.mu.RLock()
+	if s.closed.Load() {
+		s.mu.RUnlock()
+		return nil
+	}
+	timeout := s.drainTimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case s.buffer <- asyncItem{flushDone: done}:
+		s.mu.RUnlock()
+	case <-s.closing:
+		s.mu.RUnlock()
+		return nil
+	case <-timer.C:
+		s.mu.RUnlock()
+		return fmt.Errorf("async sink flush enqueue timeout (%v)", timeout)
+	}
+
+	select {
+	case <-done:
+		return nil
+	case <-s.closing:
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("async sink flush timeout (%v)", timeout)
 	}
 }
 
@@ -221,11 +283,12 @@ func (s *AsyncSink) maybeTriggerDropAlert(totalDropped uint64, loggerName string
 // -----------------------------------------------------------------------------
 
 func (s *AsyncSink) Close() error {
-	s.mu.Lock()
 	if s.closed.Swap(true) {
-		s.mu.Unlock()
 		return nil // Already closed
 	}
+	close(s.closing)
+
+	s.mu.Lock()
 	close(s.buffer)
 	timeout := s.drainTimeout
 	if timeout <= 0 {
