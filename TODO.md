@@ -12,11 +12,11 @@ tags:
 
 # TODO: flexible-logger
 
-## 🧪 Pending Multi-Service Scenarios (Staged in `sandbox-testing`)
-- [ ] **FEAT-023 End-to-End Scenarios (`sandbox-testing/02-Scenarios/go/logger_resilience_and_alerts_test.go`)**:
-  - [ ] **Scenario 1**: Saturate `AsyncSink` buffer with 10k messages -> assert at most 1 warning alert dispatched within 60s throttle window with tag `#telegram` to mock `notif-server` with accurate drop count.
-  - [ ] **Scenario 2**: Canonical SSoT Cap'n Proto zero-copy serialization over framed TCP socket -> deserialize and assert field fidelity in `log-server` mock sink.
-  - [ ] **Scenario 3**: Initiate shutdown under active logging load -> assert `Close()` terminates within the bounded drain timeout (<= 2.5s) without process hangs or leaked goroutines.
+## ✅ Completed Multi-Service Scenarios (Verified in `sandbox-testing`)
+- [x] **FEAT-023 End-to-End Scenarios (`sandbox-testing/02-Scenarios/go/logger_resilience_and_alerts_test.go`)**:
+  - [x] **Scenario 1**: Saturate `AsyncSink` buffer with 10k messages -> assert at most 1 warning alert dispatched within 60s throttle window with tag `#telegram` to mock `notif-server` with accurate drop count (`TestLoggerResilience_ThrottledTelegramDropAlert`).
+  - [x] **Scenario 2**: Canonical SSoT Cap'n Proto zero-copy serialization over framed TCP socket -> deserialize and assert field fidelity in `log-server` mock sink (`TestLoggerResilience_CanonicalSchemaRoundtrip`).
+  - [x] **Scenario 3**: Initiate shutdown under active logging load -> assert `Close()` terminates within the bounded drain timeout (<= 2.5s) without process hangs or leaked goroutines (`TestLoggerResilience_BoundedDrainTimeoutShutdown`).
 
 ## ✅ Completed
 - [x] **RollingFileWriter Rename-Failure Safety & TextSerializer Newline Escaping (`src/sink/rolling_file.go`, `src/serializers/text_serializer.go`)**: Prevented `rotate()` from truncating active logs on `os.Rename` errors and escaped `\r`/`\n` in `TextSerializer` messages.
