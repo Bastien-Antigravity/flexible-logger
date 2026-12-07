@@ -35,16 +35,16 @@ import (
 
 // RemoteNotifier sends notifications to a remote govenv NotifServer.
 type RemoteNotifier struct {
-	ip         *string
-	port       *string
-	publicIP   *string
-	appName    string
-	notifChan  chan *models.NotifMessage
-	wg         sync.WaitGroup
-	netManager *conn_manager.NetworkManager
-	conn       io.WriteCloser // stored reference for clean shutdown
-	connMu     sync.Mutex     // guards conn reference
-	connReady  chan struct{}  // signals that conn has been initialized
+	ip           *string
+	port         *string
+	publicIP     *string
+	appName      string
+	notifChan    chan *models.NotifMessage
+	wg           sync.WaitGroup
+	netManager   *conn_manager.NetworkManager
+	conn         io.WriteCloser // stored reference for clean shutdown
+	connMu       sync.Mutex     // guards conn reference
+	connReady    chan struct{}  // signals that conn has been initialized
 	closeOnce    sync.Once
 	mu           sync.RWMutex
 	closed       atomic.Bool
