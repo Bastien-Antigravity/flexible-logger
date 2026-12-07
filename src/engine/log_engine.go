@@ -20,14 +20,9 @@
 package engine
 
 import (
-	"errors"
-	"fmt"
 	"math"
 	"math/rand"
 	"path/filepath"
-	"runtime"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,7 +30,6 @@ import (
 	"github.com/Bastien-Antigravity/flexible-logger/src/error_handler"
 	"github.com/Bastien-Antigravity/flexible-logger/src/interfaces"
 	"github.com/Bastien-Antigravity/flexible-logger/src/models"
-	"github.com/Bastien-Antigravity/flexible-logger/src/sink"
 )
 
 // -----------------------------------------------------------------------------
@@ -63,17 +57,6 @@ type LogEngine struct {
 	callerSkipSet      atomic.Bool
 	atomicSamplingRate atomic.Uint64
 	samplingRateSet    atomic.Bool
-}
-
-// -----------------------------------------------------------------------------
-func (l *LogEngine) getProcessIDStr() string {
-	if l.ProcessIDStr != "" {
-		return l.ProcessIDStr
-	}
-	if l.ProcessID != 0 {
-		return strconv.Itoa(l.ProcessID)
-	}
-	return "0"
 }
 
 // -----------------------------------------------------------------------------
@@ -143,100 +126,6 @@ func (l *LogEngine) Close() {
 			}
 		}
 	})
-}
-
-// -----------------------------------------------------------------------------
-func (l *LogEngine) getEntry(level models.Level, msg string) *models.LogEntry {
-	e := models.EntryPool.Get().(*models.LogEntry)
-	e.Reset()
-	e.Timestamp = time.Now().UTC()
-	e.Level = level
-	e.Message = msg
-	e.LoggerName = l.Name
-	e.Hostname = l.Hostname
-	e.ServiceName = l.ServiceName
-
-	// Static Metadata
-	e.ProcessID = l.getProcessIDStr()
-	e.ProcessName = l.ProcessName
-
-	// Dynamic Metadata (Caller Info)
-	// Smart/Selective: Always on for Error/Critical, or if explicitly enabled for all levels
-	if l.CollectCallerInfo || level >= models.LevelError {
-		// Default skip is 3: getEntry -> Log -> Info/Debug/etc. -> User Code
-		// Add CallerSkip to handle wrapping libraries
-		pc, file, line, ok := runtime.Caller(3 + l.getCallerSkip())
-		if ok {
-			e.Filename = filepath.Base(file) // Recommendation 1A: Short Filename
-			e.LineNumber = strconv.Itoa(line)
-			if fn := runtime.FuncForPC(pc); fn != nil {
-				e.FunctionName = filepath.Base(fn.Name())
-			}
-			e.PathName = file // Keep relative/full path in PathName field just in case
-		}
-	} else {
-		e.Filename = "source-context"
-		e.LineNumber = "0"
-		e.FunctionName = "runtime-caller-skipped"
-	}
-
-	return e
-}
-
-func isOnlyBufferFullErr(err error) bool {
-	if errors.Is(err, sink.ErrBufferFull) {
-		return true
-	}
-	const prefix = "multisink write errors: "
-	msg := err.Error()
-	if !strings.HasPrefix(msg, prefix) {
-		return false
-	}
-	for _, part := range strings.Split(strings.TrimPrefix(msg, prefix), "; ") {
-		if part != sink.ErrBufferFull.Error() {
-			return false
-		}
-	}
-	return true
-}
-
-// -----------------------------------------------------------------------------
-func (l *LogEngine) dispatchEntry(e *models.LogEntry, level models.Level, msg string) {
-	if err := l.Sink.Write(e); err != nil && !isOnlyBufferFullErr(err) {
-		error_handler.ReportInternalError(l.Name, "sink", err, msg)
-	}
-
-	// Check for Notification triggers
-	if l.Notifier != nil && level >= models.LevelWarning {
-		n := &models.NotifMessage{
-			Message: msg,
-			Level:   level.String(), // Send the string representation of the level
-		}
-		if err := l.Notifier.Notify(n); err != nil && err.Error() != "no local queue bound" {
-			error_handler.ReportInternalError(l.Name, "notifier", err, msg)
-		}
-	}
-}
-
-// -----------------------------------------------------------------------------
-func (l *LogEngine) logInternal(level models.Level, format string, args ...any) {
-	if level < l.GetLevel() {
-		return
-	}
-
-	// Sampling logic
-	// We only sample non-critical logs (below Warning) if rate is set
-	// Note: 0.0 is treated as 100% (not set) for backward compatibility with zero-initialized structs
-	rate := l.getSamplingRate()
-	if rate > 0 && rate < 1.0 && level < models.LevelWarning {
-		if rand.Float64() > rate {
-			return
-		}
-	}
-
-	msg := fmt.Sprintf(format, args...)
-	e := l.getEntry(level, msg)
-	l.dispatchEntry(e, level, msg)
 }
 
 // -----------------------------------------------------------------------------

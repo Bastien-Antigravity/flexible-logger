@@ -15,6 +15,7 @@ package notifier
 // =============================================================================
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -56,7 +57,7 @@ func NewRemoteNotifier(ip, port, publicIP *string, appName string) *RemoteNotifi
 	// We use the Performance Strategy for notifications as they should be non-blocking
 	nm := conn_manager.NewPerformanceStrategy(nil)
 	nm.OnError = func(attempt int, err error, source string, msg string) {
-		error_handler.ReportInternalError("RemoteNotifier", source, err, msg)
+		error_handler.ReportTransientReconnectWarning("RemoteNotifier", source, err, 10*time.Second)
 	}
 
 	rn := &RemoteNotifier{
@@ -146,7 +147,7 @@ func (rn *RemoteNotifier) Close() error {
 func (rn *RemoteNotifier) worker() {
 	defer rn.wg.Done()
 
-	conn := rn.netManager.Connect(rn.ip, rn.port, rn.publicIP, "tcp-hello:"+rn.appName, conn_manager.ModeNonBlocking)
+	conn := rn.netManager.Connect(rn.ip, rn.port, rn.publicIP, "auto-hello:"+rn.appName, conn_manager.ModeNonBlocking)
 
 	// Store reference and signal readiness for Close() to use.
 	// This must happen even if conn is nil, to prevent Close() from blocking on <-connReady.
@@ -180,7 +181,11 @@ func (rn *RemoteNotifier) worker() {
 		// ManagedConnection handles reconnection internally
 		_, err := conn.Write(data)
 		if err != nil {
-			error_handler.ReportInternalError("RemoteNotifier", "worker.write", err, n.Message)
+			if errors.Is(err, conn_manager.ErrNoConnection) {
+				error_handler.ReportTransientReconnectWarning("RemoteNotifier", "worker.write", err, 10*time.Second)
+			} else {
+				error_handler.ReportInternalError("RemoteNotifier", "worker.write", err, n.Message)
+			}
 		}
 	}
 }

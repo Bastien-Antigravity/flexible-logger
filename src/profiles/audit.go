@@ -21,7 +21,6 @@ import (
 	"path/filepath"
 
 	"github.com/Bastien-Antigravity/flexible-logger/src/engine"
-	"github.com/Bastien-Antigravity/flexible-logger/src/error_handler"
 	"github.com/Bastien-Antigravity/flexible-logger/src/factory"
 	"github.com/Bastien-Antigravity/flexible-logger/src/helpers"
 	"github.com/Bastien-Antigravity/flexible-logger/src/interfaces"
@@ -63,12 +62,10 @@ func NewAuditLogger(name string, config *distributed_config.Config, useLocalNoti
 	// 3. Network (Sync / Blocking)
 	if lsCap, ok := resolveServerCap(config, "log_server"); ok {
 		nm := conn_manager.NewCriticalStrategy(nil)
-		nm.OnError = func(attempt int, err error, source string, msg string) {
-			error_handler.ReportInternalError(name, source, err, msg)
-		}
+		attachNetworkReconnectErrorHandler(name, nm)
 
 		// Use Connect with ModeIndefinite for Audit trail
-		conn := nm.Connect(&lsCap.IP, &lsCap.Port, publicIPPtr(config), "tcp-hello:"+name, conn_manager.ModeIndefinite)
+		conn := nm.Connect(&lsCap.IP, &lsCap.Port, publicIPPtr(config), "auto-hello:"+name, conn_manager.ModeIndefinite)
 
 		// IMPORTANT: Wrap directly in WriterSink WITHOUT an AsyncSink wrapper.
 		// This makes the log.Info() call WAIT for the socket write to complete.

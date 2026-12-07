@@ -18,11 +18,20 @@ package error_handler
 import (
 	"fmt"
 	"os"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Bastien-Antigravity/flexible-logger/src/models"
 	"github.com/Bastien-Antigravity/flexible-logger/src/serializers"
 )
+
+type reconnectThrottleState struct {
+	lastEmitNano atomic.Int64
+	suppressed   atomic.Uint64
+}
+
+var transientReconnectThrottles sync.Map
 
 // -----------------------------------------------------------------------------
 // ReportInternalError is the centralized way to report errors in the logger itself.
@@ -42,6 +51,55 @@ func ReportInternalError(loggerName string, source string, err error, originalMs
 		// Absolute fallback if serialization also fails
 		fmt.Fprintf(os.Stderr, "[%s] [ERROR] %s: INTERNAL ERROR [%s]: %v (Original: %s)\n",
 			time.Now().UTC().Format(time.RFC3339), loggerName, source, err, originalMsg)
+		return
+	}
+
+	os.Stderr.Write(data)
+}
+
+// -----------------------------------------------------------------------------
+
+// ReportTransientReconnectWarning emits a rate-limited canonical WARNING to os.Stderr
+// for recoverable cold-boot or background reconnect anomalies (e.g. log-server / notif-server
+// starting after watchdog-agent), preventing unthrottled ERROR floods from burying root causes.
+func ReportTransientReconnectWarning(loggerName string, source string, err error, window time.Duration) {
+	if window <= 0 {
+		window = 10 * time.Second
+	}
+
+	key := loggerName + "|" + source
+	rawState, _ := transientReconnectThrottles.LoadOrStore(key, &reconnectThrottleState{})
+	state := rawState.(*reconnectThrottleState)
+
+	nowNano := time.Now().UTC().UnixNano()
+	prevNano := state.lastEmitNano.Load()
+	if prevNano != 0 && (nowNano-prevNano) < window.Nanoseconds() {
+		state.suppressed.Add(1)
+		return
+	}
+	if !state.lastEmitNano.CompareAndSwap(prevNano, nowNano) {
+		state.suppressed.Add(1)
+		return
+	}
+
+	suppressed := state.suppressed.Swap(0)
+	msg := fmt.Sprintf("TRANSIENT RECONNECT [%s]: %v", source, err)
+	if suppressed > 0 {
+		msg = fmt.Sprintf("TRANSIENT RECONNECT [%s]: %v (suppressed %d repeats)", source, err, suppressed)
+	}
+
+	serializer := serializers.NewTextSerializer()
+	e := &models.LogEntry{
+		Timestamp:  time.Now().UTC(),
+		Level:      models.LevelWarning,
+		LoggerName: loggerName,
+		Message:    msg,
+	}
+
+	data, sErr := serializer.Serialize(e)
+	if sErr != nil {
+		fmt.Fprintf(os.Stderr, "[%s] [WARNING] %s: %s\n",
+			time.Now().UTC().Format(time.RFC3339), loggerName, msg)
 		return
 	}
 

@@ -19,7 +19,6 @@ import (
 	"os"
 
 	"github.com/Bastien-Antigravity/flexible-logger/src/engine"
-	"github.com/Bastien-Antigravity/flexible-logger/src/error_handler"
 	"github.com/Bastien-Antigravity/flexible-logger/src/factory"
 	"github.com/Bastien-Antigravity/flexible-logger/src/interfaces"
 	"github.com/Bastien-Antigravity/flexible-logger/src/models"
@@ -37,18 +36,17 @@ import (
 func NewHighPerfLogger(name string, config *distributed_config.Config, useLocalNotif bool) interfaces.Logger {
 	// 1. Network (Async)
 	nm := conn_manager.NewPerformanceStrategy(nil)
-	nm.OnError = func(attempt int, err error, source string, msg string) {
-		error_handler.ReportInternalError(name, source, err, msg)
-	}
+	attachNetworkReconnectErrorHandler(name, nm)
 
 	var asyncNetSink *sink.AsyncSink
 	var networkSink interfaces.Sink
 
 	if lsCap, ok := resolveServerCap(config, "log_server"); ok {
-		conn := nm.Connect(&lsCap.IP, &lsCap.Port, publicIPPtr(config), "tcp-hello:"+name, conn_manager.ModeNonBlocking)
+		conn := nm.Connect(&lsCap.IP, &lsCap.Port, publicIPPtr(config), "auto-hello:"+name, conn_manager.ModeNonBlocking)
 		if conn != nil {
 			ns := sink.NewWriterSink(conn, serializers.NewCapnpSerializer())
 			asyncNetSink = sink.NewAsyncSink(ns, 16384) // Larger buffer
+			attachAsyncNetworkErrorHandler(name, asyncNetSink)
 			networkSink = asyncNetSink
 		}
 	}

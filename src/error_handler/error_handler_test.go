@@ -20,6 +20,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReportInternalError_WritesToStderr(t *testing.T) {
@@ -44,5 +45,39 @@ func TestReportInternalError_WritesToStderr(t *testing.T) {
 	}
 	if !strings.Contains(output, "TestLogger") {
 		t.Errorf("Expected output to contain logger name, got: %s", output)
+	}
+}
+
+func TestReportTransientReconnectWarning_ThrottlesBurstsAndEmitsWarningLevel(t *testing.T) {
+	old := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("failed to create stderr pipe: %v", err)
+	}
+	os.Stderr = w
+
+	uniqueLogger := fmt.Sprintf("ThrottleTest-%d", time.Now().UTC().UnixNano())
+	simErr := fmt.Errorf("no active connection: background reconnect in progress")
+	for i := 0; i < 50; i++ {
+		ReportTransientReconnectWarning(uniqueLogger, "AsyncSink.worker", simErr, 150*time.Millisecond)
+	}
+	time.Sleep(180 * time.Millisecond)
+	ReportTransientReconnectWarning(uniqueLogger, "AsyncSink.worker", simErr, 150*time.Millisecond)
+
+	_ = w.Close()
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	os.Stderr = old
+
+	output := buf.String()
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected exactly 2 throttled WARNING lines (initial + post-window summary), got %d:\n%s", len(lines), output)
+	}
+	if !strings.Contains(lines[0], "WARNING") || !strings.Contains(lines[0], "TRANSIENT RECONNECT [AsyncSink.worker]") {
+		t.Fatalf("expected canonical WARNING transient reconnect line, got: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], "suppressed 49 repeats") {
+		t.Fatalf("expected second line to report 'suppressed 49 repeats', got: %s", lines[1])
 	}
 }

@@ -14,12 +14,21 @@ package profiles
 // =============================================================================
 
 import (
-	distributed_config "github.com/Bastien-Antigravity/distributed-config"
+	"errors"
+	"time"
+
 	"github.com/Bastien-Antigravity/flexible-logger/src/engine"
+	"github.com/Bastien-Antigravity/flexible-logger/src/error_handler"
 	"github.com/Bastien-Antigravity/flexible-logger/src/interfaces"
+	"github.com/Bastien-Antigravity/flexible-logger/src/models"
 	"github.com/Bastien-Antigravity/flexible-logger/src/notifier"
 	"github.com/Bastien-Antigravity/flexible-logger/src/sink"
+
+	distributed_config "github.com/Bastien-Antigravity/distributed-config"
+	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/conn_manager"
 )
+
+const transientReconnectWarningWindow = 10 * time.Second
 
 // -----------------------------------------------------------------------------
 
@@ -79,4 +88,35 @@ func attachNotifier(name string, config *distributed_config.Config, useLocalNoti
 	}
 
 	return logger
+}
+
+// -----------------------------------------------------------------------------
+
+func attachNetworkReconnectErrorHandler(name string, nm *conn_manager.NetworkManager) {
+	nm.OnError = func(attempt int, err error, source string, msg string) {
+		error_handler.ReportTransientReconnectWarning(name, source, err, transientReconnectWarningWindow)
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func attachAsyncNetworkErrorHandler(name string, asyncSink *sink.AsyncSink) {
+	if asyncSink == nil {
+		return
+	}
+	asyncSink.SetOnError(func(err error, entry *models.LogEntry) {
+		if errors.Is(err, conn_manager.ErrNoConnection) {
+			error_handler.ReportTransientReconnectWarning(name, "AsyncSink.worker", err, transientReconnectWarningWindow)
+			return
+		}
+		origMsg := ""
+		loggerName := name
+		if entry != nil {
+			origMsg = entry.Message
+			if entry.LoggerName != "" {
+				loggerName = entry.LoggerName
+			}
+		}
+		error_handler.ReportInternalError(loggerName, "AsyncSink.worker", err, origMsg)
+	})
 }

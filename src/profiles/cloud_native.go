@@ -18,7 +18,6 @@ import (
 	"os"
 
 	"github.com/Bastien-Antigravity/flexible-logger/src/engine"
-	"github.com/Bastien-Antigravity/flexible-logger/src/error_handler"
 	"github.com/Bastien-Antigravity/flexible-logger/src/factory"
 	"github.com/Bastien-Antigravity/flexible-logger/src/helpers"
 	"github.com/Bastien-Antigravity/flexible-logger/src/interfaces"
@@ -55,13 +54,12 @@ func NewCloudLogger(name string, config *distributed_config.Config, useLocalNoti
 	var networkSink *sink.AsyncSink
 	if lsCap, ok := resolveServerCap(config, "log_server"); ok {
 		nm := conn_manager.NewNetworkManagerWithPolicy(-1, 200, 5000, 2000, 2.0, 0.2)
-		nm.OnError = func(attempt int, err error, source string, msg string) {
-			error_handler.ReportInternalError(name, source, err, msg)
-		}
-		conn := nm.Connect(&lsCap.IP, &lsCap.Port, publicIPPtr(config), "tcp-hello:"+name, conn_manager.ModeNonBlocking)
+		attachNetworkReconnectErrorHandler(name, nm)
+		conn := nm.Connect(&lsCap.IP, &lsCap.Port, publicIPPtr(config), "auto-hello:"+name, conn_manager.ModeNonBlocking)
 		if conn != nil {
 			ns := sink.NewWriterSink(conn, serializers.NewCapnpSerializer())
 			networkSink = sink.NewAsyncSink(ns, 8192)
+			attachAsyncNetworkErrorHandler(name, networkSink)
 			sinks = append(sinks, networkSink)
 		}
 	}
