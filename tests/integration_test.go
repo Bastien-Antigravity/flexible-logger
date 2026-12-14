@@ -88,19 +88,17 @@ func TestPremium_AuditBlocking(t *testing.T) {
 	defer stop()
 
 	// 1. Setup Mock Config with mandatory capabilities
-	configData := &core.Config{
-		Common: core.CommonConfig{Name: "AuditTest"},
-		Capabilities: map[string]interface{}{
-			"log_server": map[string]interface{}{
-				"ip":   ip,
-				"port": port,
-			},
-			"notif_server": map[string]interface{}{
-				"ip":   ip,
-				"port": port,
-			},
+	configData := core.NewConfigWithCapabilities(map[string]interface{}{
+		"log_server": map[string]interface{}{
+			"ip":   ip,
+			"port": port,
 		},
-	}
+		"notif_server": map[string]interface{}{
+			"ip":   ip,
+			"port": port,
+		},
+	})
+	configData.Common = core.CommonConfig{Name: "AuditTest"}
 	cfg := &distributed_config.Config{Config: configData}
 
 	// 2. Initialize Audit Logger
@@ -123,19 +121,17 @@ func TestPremium_SamplingIntegrity(t *testing.T) {
 	defer stop()
 
 	// 1. Setup Mock Config
-	configData := &core.Config{
-		Common: core.CommonConfig{Name: "SamplingTest"},
-		Capabilities: map[string]interface{}{
-			"log_server": map[string]interface{}{
-				"ip":   ip,
-				"port": port,
-			},
-			"notif_server": map[string]interface{}{
-				"ip":   ip,
-				"port": port,
-			},
+	configData := core.NewConfigWithCapabilities(map[string]interface{}{
+		"log_server": map[string]interface{}{
+			"ip":   ip,
+			"port": port,
 		},
-	}
+		"notif_server": map[string]interface{}{
+			"ip":   ip,
+			"port": port,
+		},
+	})
+	configData.Common = core.CommonConfig{Name: "SamplingTest"}
 	cfg := &distributed_config.Config{Config: configData}
 
 	// 2. Initialize Standard Logger
@@ -168,19 +164,17 @@ func TestPremium_FleetHandshake(t *testing.T) {
 	defer stop()
 
 	// 1. Setup Mock Config with mandatory capabilities
-	configData := &core.Config{
-		Common: core.CommonConfig{Name: "FleetTest"},
-		Capabilities: map[string]interface{}{
-			"log_server": map[string]interface{}{
-				"ip":   ip,
-				"port": port,
-			},
-			"notif_server": map[string]interface{}{
-				"ip":   ip,
-				"port": port,
-			},
+	configData := core.NewConfigWithCapabilities(map[string]interface{}{
+		"log_server": map[string]interface{}{
+			"ip":   ip,
+			"port": port,
 		},
-	}
+		"notif_server": map[string]interface{}{
+			"ip":   ip,
+			"port": port,
+		},
+	})
+	configData.Common = core.CommonConfig{Name: "FleetTest"}
 	// Simulate the bridge providing a 'test' config
 	cfg := &distributed_config.Config{Config: configData}
 

@@ -38,17 +38,14 @@ func main() {
 	defer stopNotif()
 
 	// Override Config with Mock Addresses
-	if distConf.Capabilities == nil {
-		distConf.Capabilities = make(map[string]interface{})
-	}
-	distConf.Capabilities["log_server"] = map[string]interface{}{
+	distConf.SetCapability("log_server", map[string]interface{}{
 		"ip":   logIp,
 		"port": logPort,
-	}
-	distConf.Capabilities["notif_server"] = map[string]interface{}{
+	})
+	distConf.SetCapability("notif_server", map[string]interface{}{
 		"ip":   notifIp,
 		"port": notifPort,
-	}
+	})
 
 	prodLog := profiles.NewHighPerfLogger("BenchApp", distConf, false)
 

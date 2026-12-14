@@ -202,15 +202,13 @@ func TestNotifLogger_LocalQueue(t *testing.T) {
 
 	// 1. Setup Mock Config with Capability
 	// Using the core struct directly to avoid complex strategy loading in tests
-	configData := &core.Config{
-		Common: core.CommonConfig{PublicIP: ip},
-		Capabilities: map[string]interface{}{
-			"log_server": map[string]interface{}{
-				"ip":   ip,
-				"port": port,
-			},
+	configData := core.NewConfigWithCapabilities(map[string]interface{}{
+		"log_server": map[string]interface{}{
+			"ip":   ip,
+			"port": port,
 		},
-	}
+	})
+	configData.Common = core.CommonConfig{PublicIP: ip}
 	cfg := &distributed_config.Config{Config: configData}
 
 	// 2. Instantiate NotifLogger (Always use true for this profile)
@@ -286,19 +284,17 @@ func TestProfile_AppNamePropagation(t *testing.T) {
 		}
 	}()
 
-	configData := &core.Config{
-		Common: core.CommonConfig{PublicIP: ip},
-		Capabilities: map[string]interface{}{
-			"log_server": map[string]interface{}{
-				"ip":   ip,
-				"port": port,
-			},
-			"notif_server": map[string]interface{}{
-				"ip":   ip,
-				"port": port,
-			},
+	configData := core.NewConfigWithCapabilities(map[string]interface{}{
+		"log_server": map[string]interface{}{
+			"ip":   ip,
+			"port": port,
 		},
-	}
+		"notif_server": map[string]interface{}{
+			"ip":   ip,
+			"port": port,
+		},
+	})
+	configData.Common = core.CommonConfig{PublicIP: ip}
 	cfg := &distributed_config.Config{Config: configData}
 
 	// This should trigger ConnectBlocking which sends the Hello handshake
@@ -331,15 +327,13 @@ func TestStandardLogger_ColdBootDoesNotBlockWhenLogServerOffline(t *testing.T) {
 	ip, closedPort := parts[0], parts[1]
 	_ = ln.Close()
 
-	configData := &core.Config{
-		Common: core.CommonConfig{PublicIP: ip},
-		Capabilities: map[string]interface{}{
-			"log_server": map[string]interface{}{
-				"ip":   ip,
-				"port": closedPort,
-			},
+	configData := core.NewConfigWithCapabilities(map[string]interface{}{
+		"log_server": map[string]interface{}{
+			"ip":   ip,
+			"port": closedPort,
 		},
-	}
+	})
+	configData.Common = core.CommonConfig{PublicIP: ip}
 	cfg := &distributed_config.Config{Config: configData}
 
 	start := time.Now()

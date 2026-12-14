@@ -38,18 +38,15 @@ func main() {
 
 	// 1. Setup Config
 	distConf := distributed_config.New("standalone")
-	if distConf.Capabilities == nil {
-		distConf.Capabilities = make(map[string]interface{})
-	}
-	distConf.Capabilities["log_server"] = map[string]interface{}{
+	distConf.SetCapability("log_server", map[string]interface{}{
 		"ip":   "127.0.0.2",
 		"port": logPort,
-	}
+	})
 	// Add a dummy notif_server to satisfy profiles.NewHighPerfLogger
-	distConf.Capabilities["notif_server"] = map[string]interface{}{
+	distConf.SetCapability("notif_server", map[string]interface{}{
 		"ip":   "127.0.0.2",
 		"port": notifPort,
-	}
+	})
 
 	test_func(distConf)
 

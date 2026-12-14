@@ -1,11 +1,11 @@
 capnproto.org/go/capnp/v3 v3.1.0-alpha.2 h1:93ISpqHf2/3WQlfrBP0tT8Dg/RQc3uq6DV36vN0ePWk=
 capnproto.org/go/capnp/v3 v3.1.0-alpha.2/go.mod h1:2vT5D2dtG8sJGEoEKU17e+j7shdaYp1Myl8X03B3hmc=
-github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261213112845-102a55ff6c9f h1:iBhIh6CEGEJk7pQJJn46Ekp8t51L3UotOmeurft/ETc=
-github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261213112845-102a55ff6c9f/go.mod h1:LinzEVPB8novTWAQNwZXKBnRZ6y0sGuVEo6r7XnbP0s=
-github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261213112954-adc2450a3e83 h1:eEUPNrfIiEnmbP2UHZU6UhFiZEFdf6rVcxEzKg8EWjA=
-github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261213112954-adc2450a3e83/go.mod h1:JnX8saeN3qO3NQzc2TDEKiUAgMUu7vvIJivLII2qNIU=
-github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261213112054-e1217d567d01 h1:1/x7eHEcLQlh3PYulH4nNe4WTJzOlBXFPCNXh+dg/wo=
-github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261213112054-e1217d567d01/go.mod h1:vcz4NwO7YTF1uGea+FYbL1BP+45Ah+FnapZvhpdl1vI=
+github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261214000642-53e6183d8788 h1:SeXYIfQ8RsCc9JSgyUUYn6oF7bjkFYcvCggQHT108ZQ=
+github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261214000642-53e6183d8788/go.mod h1:q+CHEA7bURlWY9T3AKrRN2d0MIBpF+AOahGS8IykDmw=
+github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261214000741-8a902aed20d1 h1:0ymLf7G969PC3Szi9nakcdzFvBpew3sg6w9h39aLrfA=
+github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261214000741-8a902aed20d1/go.mod h1:Ql/vqwNtp8iiBUSFCqYnQXDfGAJ58YDubKEB5can5RM=
+github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261213164416-f3dd3a907075 h1:HNkp14hy3ep17QopfGjlUHqgGoxbqPOT6UfooiSnyu4=
+github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261213164416-f3dd3a907075/go.mod h1:vcz4NwO7YTF1uGea+FYbL1BP+45Ah+FnapZvhpdl1vI=
 github.com/colega/zeropool v0.0.0-20230505084239-6fb4a4f75381 h1:d5EKgQfRQvO97jnISfR89AiCCCJMwMFoSxUiU0OGCRU=
 github.com/colega/zeropool v0.0.0-20230505084239-6fb4a4f75381/go.mod h1:OU76gHeRo8xrzGJU3F3I1CqX1ekM8dfJw0+wPeMwnp0=
 github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc h1:U9qPSI2PIWSS1VwoXQT9A3Wy9MM3WgvqSxFWenqJduM=

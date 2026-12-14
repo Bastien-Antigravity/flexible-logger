@@ -80,17 +80,14 @@ func TestLogServerConnection(t *testing.T) {
 
 	// 2. Setup Config
 	distConf := distributed_config.New("standalone")
-	if distConf.Capabilities == nil {
-		distConf.Capabilities = make(map[string]interface{})
-	}
-	distConf.Capabilities["log_server"] = map[string]interface{}{
+	distConf.SetCapability("log_server", map[string]interface{}{
 		"ip":   logIp,
 		"port": logPort,
-	}
-	distConf.Capabilities["notif_server"] = map[string]interface{}{
+	})
+	distConf.SetCapability("notif_server", map[string]interface{}{
 		"ip":   logIp,
 		"port": logPort,
-	}
+	})
 
 	// Initialize Logger - This will attempt to connect
 	// Note: If the server is not running, this might fail depending on retry policy
@@ -116,17 +113,14 @@ func BenchmarkLogServerThroughput(b *testing.B) {
 
 	// Setup Config
 	distConf := distributed_config.New("standalone")
-	if distConf.Capabilities == nil {
-		distConf.Capabilities = make(map[string]interface{})
-	}
-	distConf.Capabilities["log_server"] = map[string]interface{}{
+	distConf.SetCapability("log_server", map[string]interface{}{
 		"ip":   logIp,
 		"port": logPort,
-	}
-	distConf.Capabilities["notif_server"] = map[string]interface{}{
+	})
+	distConf.SetCapability("notif_server", map[string]interface{}{
 		"ip":   logIp,
 		"port": logPort,
-	}
+	})
 
 	logger := profiles.NewHighPerfLogger("BenchmarkClient", distConf, false)
 	defer logger.Close()
