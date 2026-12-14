@@ -1,9 +1,9 @@
 capnproto.org/go/capnp/v3 v3.1.0-alpha.2 h1:93ISpqHf2/3WQlfrBP0tT8Dg/RQc3uq6DV36vN0ePWk=
 capnproto.org/go/capnp/v3 v3.1.0-alpha.2/go.mod h1:2vT5D2dtG8sJGEoEKU17e+j7shdaYp1Myl8X03B3hmc=
-github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261214000642-53e6183d8788 h1:SeXYIfQ8RsCc9JSgyUUYn6oF7bjkFYcvCggQHT108ZQ=
-github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261214000642-53e6183d8788/go.mod h1:q+CHEA7bURlWY9T3AKrRN2d0MIBpF+AOahGS8IykDmw=
-github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261214000741-8a902aed20d1 h1:0ymLf7G969PC3Szi9nakcdzFvBpew3sg6w9h39aLrfA=
-github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261214000741-8a902aed20d1/go.mod h1:Ql/vqwNtp8iiBUSFCqYnQXDfGAJ58YDubKEB5can5RM=
+github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261214161836-6e71d9eceb74 h1:ISQeJXnUDa+Gznqd9xppmj7lPqQ+lNSd5z8xRsRTG1Y=
+github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261214161836-6e71d9eceb74/go.mod h1:q+CHEA7bURlWY9T3AKrRN2d0MIBpF+AOahGS8IykDmw=
+github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261214114709-75a1b55ce45a h1:HtDYm8H9ESMbognE+Sq8YtpWaRyxexs2IrUNusW8b0o=
+github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261214114709-75a1b55ce45a/go.mod h1:jYm8+NfoEybu6mWy1Hsrq5kpkiAAPhQdPjVn6xsnd+M=
 github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261213164416-f3dd3a907075 h1:HNkp14hy3ep17QopfGjlUHqgGoxbqPOT6UfooiSnyu4=
 github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261213164416-f3dd3a907075/go.mod h1:vcz4NwO7YTF1uGea+FYbL1BP+45Ah+FnapZvhpdl1vI=
 github.com/colega/zeropool v0.0.0-20230505084239-6fb4a4f75381 h1:d5EKgQfRQvO97jnISfR89AiCCCJMwMFoSxUiU0OGCRU=

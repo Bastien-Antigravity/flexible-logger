@@ -4,8 +4,8 @@ go 1.25.8
 
 require (
 	capnproto.org/go/capnp/v3 v3.1.0-alpha.2
-	github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261214000642-53e6183d8788
-	github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261214000741-8a902aed20d1
+	github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261214161836-6e71d9eceb74
+	github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261214114709-75a1b55ce45a
 )
 
 require (
