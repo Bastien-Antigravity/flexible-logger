@@ -15,10 +15,11 @@ package profiles
 // =============================================================================
 
 import (
-	distributed_config "github.com/Bastien-Antigravity/distributed-config"
 	"github.com/Bastien-Antigravity/flexible-logger/src/interfaces"
 	"github.com/Bastien-Antigravity/flexible-logger/src/models"
 	"github.com/Bastien-Antigravity/flexible-logger/src/notifier"
+
+	distributed_config "github.com/Bastien-Antigravity/distributed-config"
 )
 
 // -----------------------------------------------------------------------------
@@ -56,5 +57,5 @@ func (nl *NotifLoggerWrapper) Unwrap() any {
 
 // NewNotifLogger creates an asynchronous logger wired with LocalNotifier.
 func NewNotifLogger(name string, config *distributed_config.Config, useLocalNotif bool) *NotifLoggerWrapper {
-	return NewNoLockLogger(name, config, true).(*NotifLoggerWrapper)
+	return NewAsyncLogger(name, config, true).(*NotifLoggerWrapper)
 }

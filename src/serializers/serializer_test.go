@@ -188,3 +188,55 @@ func TestCapnpSerializer(t *testing.T) {
 		}
 	}
 }
+
+func newBenchmarkEntry() *models.LogEntry {
+	return &models.LogEntry{
+		Timestamp:    time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
+		Level:        models.LevelInfo,
+		Message:      "benchmark payload for serializer allocation measurement",
+		Hostname:     "gateway-01",
+		LoggerName:   "order-router",
+		ServiceName:  "order-router",
+		ProcessID:    "4242",
+		ProcessName:  "order-router",
+		Filename:     "router.go",
+		FunctionName: "Dispatch",
+		LineNumber:   "128",
+	}
+}
+
+func BenchmarkTextSerializer(b *testing.B) {
+	s := NewTextSerializer()
+	entry := newBenchmarkEntry()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := s.Serialize(entry); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkJSONSerializer(b *testing.B) {
+	s := NewJSONSerializer()
+	entry := newBenchmarkEntry()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := s.Serialize(entry); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCapnpSerializer(b *testing.B) {
+	s := NewCapnpSerializer()
+	entry := newBenchmarkEntry()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := s.Serialize(entry); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

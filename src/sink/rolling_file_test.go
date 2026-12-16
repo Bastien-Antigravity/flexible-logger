@@ -105,3 +105,42 @@ func TestRollingFileWriter_RotateRenameFailurePreservesActiveLog(t *testing.T) {
 		t.Fatalf("Active log truncated or corrupted on rename failure! Got %q, want %q", string(activeContent), expected)
 	}
 }
+
+// -----------------------------------------------------------------------------
+
+func TestRollingFileWriter_SyncOnWrite(t *testing.T) {
+	tempDir := t.TempDir()
+	logPath := filepath.Join(tempDir, "audit_sync.log")
+
+	writer, err := NewRollingFileWriter(logPath, 40, 2)
+	if err != nil {
+		t.Fatalf("Failed to create RollingFileWriter: %v", err)
+	}
+	defer writer.Close()
+
+	writer.SetSyncOnWrite(true)
+
+	rec1 := []byte("audit-record-0000000000001\n") // 27 bytes
+	if _, err := writer.Write(rec1); err != nil {
+		t.Fatalf("SyncOnWrite Write 1 failed: %v", err)
+	}
+	rec2 := []byte("audit-record-0000000000002\n") // triggers rotation
+	if _, err := writer.Write(rec2); err != nil {
+		t.Fatalf("SyncOnWrite Write 2 (rotated) failed: %v", err)
+	}
+
+	active, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("Read active failed: %v", err)
+	}
+	if string(active) != string(rec2) {
+		t.Fatalf("Expected active content %q, got %q", string(rec2), string(active))
+	}
+	backup, err := os.ReadFile(fmt.Sprintf("%s.0", logPath))
+	if err != nil {
+		t.Fatalf("Read backup failed: %v", err)
+	}
+	if string(backup) != string(rec1) {
+		t.Fatalf("Expected backup content %q, got %q", string(rec1), string(backup))
+	}
+}

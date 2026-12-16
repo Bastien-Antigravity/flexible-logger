@@ -13,14 +13,17 @@ package sink
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Bastien-Antigravity/flexible-logger/src/interfaces"
 	"github.com/Bastien-Antigravity/flexible-logger/src/models"
 )
 
@@ -559,5 +562,272 @@ func TestAsyncSink_Flush_DrainsWithoutClosing(t *testing.T) {
 	}
 	if !strings.Contains(string(rawAfter), "post-flush-entry") {
 		t.Fatalf("Expected post-flush-entry on disk after second Flush")
+	}
+}
+
+type errWriter struct {
+	err error
+}
+
+func (e *errWriter) Write(p []byte) (int, error) {
+	return 0, e.err
+}
+
+func verifySinkOwnershipContract(t *testing.T, name string, build func() interfaces.Sink) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) {
+		before := models.DoubleReleaseCount()
+		s := build()
+
+		for i := 0; i < 10; i++ {
+			e := models.EntryPool.Get().(*models.LogEntry)
+			e.Reset()
+			e.LoggerName = "contract-test"
+			e.Message = fmt.Sprintf("msg-%d", i)
+			_ = s.Write(e)
+		}
+		_ = s.Close()
+
+		// Write after Close must also consume its reference cleanly without double-releasing
+		afterClose := models.EntryPool.Get().(*models.LogEntry)
+		afterClose.Reset()
+		afterClose.Message = "post-close"
+		_ = s.Write(afterClose)
+
+		if got := models.DoubleReleaseCount(); got != before {
+			t.Fatalf("%s: expected zero double releases, got delta=%d", name, got-before)
+		}
+	})
+}
+
+func TestSinkOwnershipContract_AllBuiltInSinks(t *testing.T) {
+	verifySinkOwnershipContract(t, "ConsoleSink", func() interfaces.Sink {
+		return NewConsoleSink()
+	})
+	verifySinkOwnershipContract(t, "WriterSink_Healthy", func() interfaces.Sink {
+		return NewWriterSink(&bytes.Buffer{}, &MockSerializer{})
+	})
+	verifySinkOwnershipContract(t, "WriterSink_FailingIO", func() interfaces.Sink {
+		return NewWriterSink(&errWriter{err: errors.New("broken pipe")}, &MockSerializer{})
+	})
+	verifySinkOwnershipContract(t, "AsyncSink_Normal", func() interfaces.Sink {
+		return NewAsyncSink(&MockSink{}, 16)
+	})
+	verifySinkOwnershipContract(t, "AsyncSink_Saturated", func() interfaces.Sink {
+		return NewAsyncSink(&MockSink{}, 1)
+	})
+	verifySinkOwnershipContract(t, "MultiSink_MixedHealthyAndFailing", func() interfaces.Sink {
+		return NewMultiSink(
+			&MockSink{},
+			&errorFailingSink{err: errors.New("disk full")},
+			NewAsyncSink(&MockSink{}, 8),
+		)
+	})
+}
+
+func TestAsyncSink_BufferOverflow_ConcurrentConfigAndClose_NoDeadlock(t *testing.T) {
+	blocker := &blockingMockSink{
+		unblock: make(chan struct{}),
+		started: make(chan struct{}),
+	}
+	asyncSink := NewAsyncSink(blocker, 2)
+	asyncSink.SetDropAlertInterval(0)
+
+	// Block the worker on the first entry so subsequent writes overflow the buffer
+	first := models.EntryPool.Get().(*models.LogEntry)
+	first.Reset()
+	first.Message = "blocker"
+	if err := asyncSink.Write(first); err != nil {
+		t.Fatalf("Initial Write failed: %v", err)
+	}
+	<-blocker.started
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		stopWriters := make(chan struct{})
+		var writersWG sync.WaitGroup
+
+		for g := 0; g < 8; g++ {
+			writersWG.Add(1)
+			go func(id int) {
+				defer writersWG.Done()
+				for {
+					select {
+					case <-stopWriters:
+						return
+					default:
+						e := models.EntryPool.Get().(*models.LogEntry)
+						e.Reset()
+						e.LoggerName = "deadlock-test"
+						e.Message = fmt.Sprintf("overflow-%d", id)
+						_ = asyncSink.Write(e)
+					}
+				}
+			}(g)
+		}
+
+		// Hammer Lock()-acquiring setters while writers continuously overflow the buffer
+		notif := &mockDropNotifier{}
+		for i := 0; i < 100; i++ {
+			asyncSink.SetDropNotifier(notif, "deadlock-test")
+			asyncSink.SetOnDropAlert(func(uint64, uint64) {})
+			asyncSink.SetOnError(func(error, *models.LogEntry) {})
+			asyncSink.SetDrainTimeout(50 * time.Millisecond)
+		}
+
+		close(blocker.unblock)
+		_ = asyncSink.Close()
+		close(stopWriters)
+		writersWG.Wait()
+	}()
+
+	select {
+	case <-done:
+		// Completed without deadlock
+	case <-time.After(2 * time.Second):
+		close(blocker.unblock)
+		t.Fatal("DEADLOCK detected in AsyncSink.Write during buffer overflow with concurrent Lock() callers")
+	}
+}
+
+type interruptibleBlockingSink struct {
+	unblock    chan struct{}
+	started    chan struct{}
+	startOnce  sync.Once
+	closeOnce  sync.Once
+	writeCount atomic.Int64
+}
+
+func (s *interruptibleBlockingSink) Write(entry *models.LogEntry) error {
+	s.writeCount.Add(1)
+	s.startOnce.Do(func() {
+		close(s.started)
+	})
+	<-s.unblock
+	if entry != nil {
+		entry.Release()
+	}
+	return nil
+}
+
+func (s *interruptibleBlockingSink) Close() error {
+	s.closeOnce.Do(func() {
+		close(s.unblock)
+	})
+	return nil
+}
+
+func TestAsyncSink_Close_AbortFastDrainsQueuedEntries(t *testing.T) {
+	downstream := &interruptibleBlockingSink{
+		unblock: make(chan struct{}),
+		started: make(chan struct{}),
+	}
+	asyncSink := NewAsyncSink(downstream, 64)
+	asyncSink.SetDrainTimeout(40 * time.Millisecond)
+
+	// Entry 1 blocks inside downstream.Write
+	e0 := models.EntryPool.Get().(*models.LogEntry)
+	e0.Reset()
+	e0.Message = "in-flight"
+	if err := asyncSink.Write(e0); err != nil {
+		t.Fatalf("Write 0 failed: %v", err)
+	}
+	<-downstream.started
+
+	// Queue 49 additional entries behind the blocked worker
+	for i := 0; i < 49; i++ {
+		e := models.EntryPool.Get().(*models.LogEntry)
+		e.Reset()
+		e.Message = fmt.Sprintf("queued-%d", i)
+		if err := asyncSink.Write(e); err != nil {
+			t.Fatalf("Queued write %d failed: %v", i, err)
+		}
+	}
+
+	beforeDouble := models.DoubleReleaseCount()
+	err := asyncSink.Close()
+	if !errors.Is(err, ErrDrainTimeoutAborted) {
+		t.Fatalf("Expected ErrDrainTimeoutAborted, got: %v", err)
+	}
+	if got := downstream.writeCount.Load(); got != 1 {
+		t.Fatalf("Expected downstream.Write to be called only once (remaining 49 fast-aborted), got %d", got)
+	}
+	if got := asyncSink.DroppedCount(); got != 49 {
+		t.Fatalf("Expected 49 aborted entries counted in DroppedCount(), got %d", got)
+	}
+	if got := models.DoubleReleaseCount(); got != beforeDouble {
+		t.Fatalf("Expected zero double releases during fast-abort drain, got delta=%d", got-beforeDouble)
+	}
+}
+
+func TestAsyncSink_Close_UninterruptibleWorkerReportsStalled(t *testing.T) {
+	blocker := &blockingMockSink{
+		unblock: make(chan struct{}),
+		started: make(chan struct{}),
+	}
+	asyncSink := NewAsyncSink(blocker, 4)
+	asyncSink.SetDrainTimeout(40 * time.Millisecond)
+
+	e := models.EntryPool.Get().(*models.LogEntry)
+	e.Reset()
+	e.Message = "wedged"
+	if err := asyncSink.Write(e); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	<-blocker.started
+
+	start := time.Now()
+	err := asyncSink.Close()
+	elapsed := time.Since(start)
+	close(blocker.unblock)
+
+	if !errors.Is(err, ErrWorkerShutdownStalled) {
+		t.Fatalf("Expected ErrWorkerShutdownStalled when downstream Close() does not unblock Write, got: %v", err)
+	}
+	if elapsed > 350*time.Millisecond {
+		t.Fatalf("Expected stalled Close() to return promptly within <350ms, took %v", elapsed)
+	}
+}
+
+func TestAsyncSink_NegativeAndZeroCapacity_ClampedSafely(t *testing.T) {
+	for _, capVal := range []int{-5, 0} {
+		mock := &MockSink{}
+		as := NewAsyncSink(mock, capVal)
+		e := models.EntryPool.Get().(*models.LogEntry)
+		e.Reset()
+		e.Message = fmt.Sprintf("cap-%d", capVal)
+		if err := as.Write(e); err != nil {
+			t.Fatalf("Expected Write with initial cap %d to succeed after clamping, got: %v", capVal, err)
+		}
+		if err := as.Close(); err != nil {
+			t.Fatalf("Close with initial cap %d failed: %v", capVal, err)
+		}
+		if mock.GetWriteCount() != 1 {
+			t.Fatalf("Expected 1 write for cap %d, got %d", capVal, mock.GetWriteCount())
+		}
+	}
+}
+
+func TestWriterSink_WriteAfterClose_CountsWriteErrors(t *testing.T) {
+	ws := NewWriterSink(&bytes.Buffer{}, &MockSerializer{})
+	if err := ws.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	beforeDouble := models.DoubleReleaseCount()
+	e := models.EntryPool.Get().(*models.LogEntry)
+	e.Reset()
+	e.Message = "after-close"
+
+	err := ws.Write(e)
+	if !errors.Is(err, ErrSinkClosed) {
+		t.Fatalf("Expected ErrSinkClosed after WriterSink.Close(), got: %v", err)
+	}
+	if got := ws.WriteErrors(); got != 1 {
+		t.Fatalf("Expected WriteErrors() == 1, got %d", got)
+	}
+	if got := models.DoubleReleaseCount(); got != beforeDouble {
+		t.Fatalf("Expected zero double releases on post-close Write, got delta=%d", got-beforeDouble)
 	}
 }

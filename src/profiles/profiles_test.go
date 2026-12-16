@@ -59,7 +59,7 @@ func TestAllProfiles(t *testing.T) {
 		{"Audit", func() interfaces.Logger { return NewAuditLogger("test-audit", nil, false) }},
 		{"CloudNative", func() interfaces.Logger { return NewCloudLogger("test-cloud", nil, false) }},
 		{"HighPerf", func() interfaces.Logger { return NewHighPerfLogger("test-hp", nil, false) }},
-		{"NoLock", func() interfaces.Logger { return NewNoLockLogger("test-nolock", nil, false) }},
+		{"Async", func() interfaces.Logger { return NewAsyncLogger("test-async", nil, false) }},
 		{"NotifLogger", func() interfaces.Logger { return NewNotifLogger("test-notif-nil", nil, true) }},
 	}
 
@@ -348,4 +348,46 @@ func TestStandardLogger_ColdBootDoesNotBlockWhenLogServerOffline(t *testing.T) {
 		t.Fatalf("Expected non-blocking cold boot (<200ms) when log-server is offline, took %v", elapsed)
 	}
 	logger.Info("Cold boot log message while log-server is offline")
+}
+
+func TestBuildLogger_CustomDeclarativeProfile(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("LOG_DIR", tmpDir)
+
+	logger := BuildLogger(ProfileSpec{
+		Name:              "declarative-custom",
+		ProfileLabel:      "CustomProfile",
+		Level:             models.LevelDebug,
+		CollectCallerInfo: true,
+		SamplingRate:      1.0,
+		Console:           ConsoleSpec{Enabled: true, AsyncBuffer: 64},
+		File:              FileSpec{Enabled: true, SyncOnWrite: true, JSON: true},
+		UseLocalNotif:     true,
+	})
+	if logger == nil {
+		t.Fatal("Expected non-nil custom logger from BuildLogger")
+	}
+
+	wrapper, ok := logger.(*NotifLoggerWrapper)
+	if !ok {
+		t.Fatalf("Expected *NotifLoggerWrapper when UseLocalNotif=true, got %T", logger)
+	}
+	ch := make(chan *models.NotifMessage, 4)
+	wrapper.SetLocalNotifQueue(ch)
+
+	logger.Debug("declarative debug record")
+	logger.Warning("declarative warning alert")
+
+	select {
+	case msg := <-ch:
+		if msg.Message != "declarative warning alert" {
+			t.Fatalf("Expected warning alert message, got %q", msg.Message)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Timed out waiting for local notification from declarative profile")
+	}
+
+	wrapper.SetLocalNotifQueue(nil)
+	logger.Close()
+	close(ch)
 }

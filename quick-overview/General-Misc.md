@@ -46,12 +46,12 @@ All observability documents and log-aggregation filters in the Bastien-Antigravi
 All operational logger profiles are fully integrated with the `distributed-config` package. By updating the active configuration YAML (e.g., changing the logger profile key to `CloudNative` or `Audit` in the config server), the backend logger adjusts its sink topology on subsequent restarts.
 
 ### Can the logger block my application main thread?
-* **Audit Profile**: Yes, by design. The Audit profile enforces synchronous local disk writes and blocking network TCP socket delivery (`ModeIndefinite`), waiting for socket transmission before returning.
-* **Standard Profile**: Synchronous on local destinations (Console and local File) to guarantee zero local log loss, but asynchronous on network log streaming.
-* **CloudNative / HighPerf / NoLock / Minimal**: Fully asynchronous. Application calls push to in-memory buffered channels (`AsyncSink`) and return immediately. If an asynchronous buffer fills to capacity under extreme pressure, entries are dropped according to the non-blocking `DropNewest` policy to prevent application deadlocks. (Probabilistic sampling is a distinct, configurable feature evaluated at ingestion).
+* **Audit Profile**: Yes, by design. The Audit profile enforces synchronous local `fsync` (`SyncOnWrite`) disk writes and blocking network TCP socket delivery (`ModeIndefinite`), waiting for local disk sync and socket write completion before returning (note: remote `log-server` delivery is a one-way TCP stream without per-record server ACKs).
+* **Standard Profile**: Synchronous on local destinations (Console and local File) to avoid local buffer drops, and asynchronous on network log streaming.
+* **CloudNative / HighPerf / Async / Minimal**: Fully asynchronous on the caller path. Application calls push to in-memory buffered channels (`AsyncSink`) and return immediately. If an asynchronous buffer fills to capacity under extreme pressure, entries are dropped according to the non-blocking `DropNewest` policy to prevent application stalls. (Probabilistic sampling is a distinct, configurable feature evaluated at ingestion).
 
 ### What happens during shutdown if a downstream network sink hangs?
-`AsyncSink.Close()` implements a configurable **bounded drain timeout** (default 2.0s via `SetDrainTimeout`). If downstream network writers hang, the drain loop times out, forcefully closes downstream writers, and returns immediately so service shutdown is never blocked.
+`AsyncSink.Close()` and `RemoteNotifier.Close()` implement a configurable **bounded drain timeout** (default 2.0s via `SetDrainTimeout`). If downstream writers hang, `Close()` sets an abort flag so remaining queued entries are fast-released without calling closed writers, closes downstream resources, and reports either `ErrDrainTimeoutAborted` (worker confirmed terminated) or `ErrWorkerShutdownStalled` (uninterruptible downstream writer) promptly without hanging shutdown.
 
 ### How are buffer drops monitored without flooding Telegram or notif-server?
 Drops are counted lock-free via `AsyncSink.DroppedCount() uint64`. Whenever drops occur, an atomic CAS rate-limiter ensures at most **one** warning notification is dispatched every 60 seconds (tagged `telegram`) with the count of drops in that window and cumulative drops.

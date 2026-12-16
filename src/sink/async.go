@@ -1,7 +1,8 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
 // Asynchronous channel-buffered sink decoupling caller execution from
-// underlying I/O latency.
+// underlying I/O latency. Failure policy: Drop-Newest + Throttled WARNING on
+// buffer saturation; bounded drain timeout with fast abort on Close().
 //
 // DATA FLOW:
 // 1. Receives LogEntry in non-blocking select buffer.
@@ -11,7 +12,7 @@
 // KEY PARAMETERS:
 // - buffer: Buffered channel queue.
 // - next: Downstream target sink.
-// - droppedCount: Atomic counter tracking entries dropped on buffer saturation.
+// - droppedCount: Atomic counter tracking entries dropped on buffer saturation or abort.
 // - OnError: Optional callback for write failures.
 // -----------------------------------------------------------------------------
 
@@ -31,8 +32,25 @@ import (
 
 // -----------------------------------------------------------------------------
 
+const (
+	defaultAsyncBufferSize = 1024
+	defaultWorkerStopGrace = 100 * time.Millisecond
+	minWorkerStopGrace     = 20 * time.Millisecond
+)
+
 // ErrBufferFull is returned by AsyncSink.Write when the bounded buffer is saturated.
 var ErrBufferFull = errors.New("buffer full, log dropped")
+
+// ErrSinkClosed is returned when writing to a sink that has already been closed.
+var ErrSinkClosed = errors.New("sink closed")
+
+// ErrDrainTimeoutAborted is returned by AsyncSink.Close when drain timed out,
+// remaining queued items were aborted, and the worker goroutine exited cleanly.
+var ErrDrainTimeoutAborted = errors.New("async sink drain timeout: shutdown completed with remaining buffer aborted")
+
+// ErrWorkerShutdownStalled is returned by AsyncSink.Close when drain timed out
+// and the downstream sink failed to unblock the worker goroutine after Close().
+var ErrWorkerShutdownStalled = errors.New("async sink drain timeout: worker stalled in uninterruptible downstream sink")
 
 // -----------------------------------------------------------------------------
 type asyncItem struct {
@@ -49,6 +67,7 @@ type AsyncSink struct {
 	bufferSize        int
 	drainTimeout      time.Duration
 	closed            atomic.Bool
+	aborted           atomic.Bool
 	droppedCount      atomic.Uint64
 	lastAlertNano     atomic.Int64
 	lastAlertedDrops  atomic.Uint64
@@ -62,6 +81,9 @@ type AsyncSink struct {
 
 // -----------------------------------------------------------------------------
 func NewAsyncSink(next interfaces.Sink, bufferSize int) *AsyncSink {
+	if bufferSize <= 0 {
+		bufferSize = defaultAsyncBufferSize
+	}
 	s := &AsyncSink{
 		next:         next,
 		buffer:       make(chan asyncItem, bufferSize),
@@ -118,21 +140,53 @@ func (s *AsyncSink) SetDrainTimeout(timeout time.Duration) {
 
 // -----------------------------------------------------------------------------
 
+func (s *AsyncSink) discardAbortedItem(item asyncItem) {
+	if item.flushDone != nil {
+		close(item.flushDone)
+		return
+	}
+	if item.entry != nil {
+		s.droppedCount.Add(1)
+		item.entry.Release()
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+func (s *AsyncSink) handleFlushItem(item asyncItem) {
+	if s.next != nil {
+		if flusher, ok := s.next.(interfaces.Flusher); ok {
+			if err := flusher.Flush(); err != nil {
+				s.mu.RLock()
+				svc := s.serviceName
+				s.mu.RUnlock()
+				error_handler.ReportInternalError(svc, "AsyncSink.Flush", err, "")
+			}
+		}
+	}
+	close(item.flushDone)
+}
+
+// -----------------------------------------------------------------------------
+
 func (s *AsyncSink) worker() {
 	defer s.wg.Done()
 	for item := range s.buffer {
+		if s.aborted.Load() {
+			s.discardAbortedItem(item)
+			continue
+		}
 		if item.flushDone != nil {
-			if flusher, ok := s.next.(interfaces.Flusher); ok {
-				if err := flusher.Flush(); err != nil {
-					error_handler.ReportInternalError(s.serviceName, "AsyncSink.Flush", err, "")
-				}
-			}
-			close(item.flushDone)
+			s.handleFlushItem(item)
 			continue
 		}
 
 		entry := item.entry
 		if entry == nil {
+			continue
+		}
+		if s.next == nil {
+			entry.Release()
 			continue
 		}
 
@@ -159,7 +213,7 @@ func (s *AsyncSink) worker() {
 }
 
 // -----------------------------------------------------------------------------
-// DroppedCount returns the total number of log entries dropped due to buffer saturation.
+// DroppedCount returns the total number of log entries dropped due to buffer saturation or shutdown abort.
 func (s *AsyncSink) DroppedCount() uint64 {
 	return s.droppedCount.Load()
 }
@@ -168,20 +222,28 @@ func (s *AsyncSink) DroppedCount() uint64 {
 
 func (s *AsyncSink) Write(entry *models.LogEntry) error {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	if s.closed.Load() {
-		entry.Release()
-		return fmt.Errorf("sink closed")
+		s.mu.RUnlock()
+		if entry != nil {
+			entry.Release()
+		}
+		return ErrSinkClosed
 	}
 
 	select {
 	case s.buffer <- asyncItem{entry: entry}:
+		s.mu.RUnlock()
 		return nil
 	default:
+		// Release RLock BEFORE releasing entry or invoking drop alerts to avoid
+		// recursive RWMutex.RLock deadlocks with concurrent Lock() callers.
+		s.mu.RUnlock()
 		total := s.droppedCount.Add(1)
-		loggerName := entry.LoggerName
-		entry.Release() // Drop = Release ownership
+		loggerName := ""
+		if entry != nil {
+			loggerName = entry.LoggerName
+			entry.Release() // Drop = Release ownership
+		}
 		s.maybeTriggerDropAlert(total, loggerName)
 		return ErrBufferFull
 	}
@@ -282,6 +344,15 @@ func (s *AsyncSink) maybeTriggerDropAlert(totalDropped uint64, loggerName string
 
 // -----------------------------------------------------------------------------
 
+func (s *AsyncSink) closeDownstream() error {
+	if s.next == nil {
+		return nil
+	}
+	return s.next.Close()
+}
+
+// -----------------------------------------------------------------------------
+
 func (s *AsyncSink) Close() error {
 	if s.closed.Swap(true) {
 		return nil // Already closed
@@ -302,15 +373,39 @@ func (s *AsyncSink) Close() error {
 		close(drained)
 	}()
 
+	drainTimer := time.NewTimer(timeout)
+	defer drainTimer.Stop()
+
 	select {
 	case <-drained:
-		return s.next.Close()
-	case <-time.After(timeout):
-		// Timeout reached while draining; close underlying sink to abort hanging downstream operations
-		closeErr := s.next.Close()
-		if closeErr != nil {
-			return fmt.Errorf("async sink drain timeout (%v): downstream close failed: %w", timeout, closeErr)
+		return s.closeDownstream()
+	case <-drainTimer.C:
+		// Signal worker to fast-drain remaining queued items without calling downstream Write,
+		// then close the downstream sink to interrupt any blocked in-flight write.
+		s.aborted.Store(true)
+		closeErr := s.closeDownstream()
+
+		grace := defaultWorkerStopGrace
+		if timeout < grace {
+			grace = timeout
 		}
-		return fmt.Errorf("async sink drain timeout (%v): shutdown completed with remaining buffer aborted", timeout)
+		if grace < minWorkerStopGrace {
+			grace = minWorkerStopGrace
+		}
+		graceTimer := time.NewTimer(grace)
+		defer graceTimer.Stop()
+
+		select {
+		case <-drained:
+			if closeErr != nil {
+				return fmt.Errorf("%w (%v): downstream close failed: %v", ErrDrainTimeoutAborted, timeout, closeErr)
+			}
+			return fmt.Errorf("%w (%v)", ErrDrainTimeoutAborted, timeout)
+		case <-graceTimer.C:
+			if closeErr != nil {
+				return fmt.Errorf("%w (%v): downstream close failed: %v", ErrWorkerShutdownStalled, timeout, closeErr)
+			}
+			return fmt.Errorf("%w (%v)", ErrWorkerShutdownStalled, timeout)
+		}
 	}
 }

@@ -1,7 +1,7 @@
 package models
 
 // =============================================================================
-// ESSENTIAL PROCESS: Core LogEntry model representing structured log events with atomic reference counting for zero-allocation pooling.
+// ESSENTIAL PROCESS: Core LogEntry model representing structured log events with atomic reference counting for low-allocation sync.Pool recycling.
 //
 // DATA FLOW:
 //   1. Allocated from global sync.Pool.
@@ -12,12 +12,23 @@ package models
 // KEY PARAMETERS:
 //   - LogEntry: Core event model.
 //   - refCount: Atomic counter governing pool recycling.
+//   - pooled: Marks entries acquired via Reset() for safe EntryPool recycling.
 // =============================================================================
 
 import (
 	"sync/atomic"
 	"time"
 )
+
+var doubleReleaseCount atomic.Uint64
+
+// -----------------------------------------------------------------------------
+
+// DoubleReleaseCount returns the cumulative number of extra Release calls
+// detected on already-released pooled LogEntry instances.
+func DoubleReleaseCount() uint64 {
+	return doubleReleaseCount.Load()
+}
 
 // -----------------------------------------------------------------------------
 // LogEntry represents a single log message.
@@ -40,31 +51,65 @@ type LogEntry struct {
 	ServiceName  string    `json:"serviceName,omitempty"`
 	PathName     string    `json:"pathName,omitempty"`
 
-	// refCount manages the lifecycle of the entry across multiple sinks
+	// refCount manages the lifecycle of the entry across multiple sinks.
 	refCount int32
+	// pooled marks entries initialized via Reset() so direct struct literals are never recycled into EntryPool.
+	pooled bool
 }
 
 // -----------------------------------------------------------------------------
-// Reset clears the LogEntry for reuse.
+// Reset clears the LogEntry for reuse and marks it as pool-managed with refCount=1.
 func (e *LogEntry) Reset() {
-	// Zero out all fields in one optimized operation
-	*e = LogEntry{}
-
-	// Reset refCount to 1 (owned by whoever got it from pool)
+	*e = LogEntry{pooled: true}
 	atomic.StoreInt32(&e.refCount, 1)
 }
 
 // -----------------------------------------------------------------------------
 // Retain increments the reference count.
 // Must be called when passing the entry to an additional async consumer.
+// For pooled entries, Retain refuses to revive an entry whose refCount already reached zero.
 func (e *LogEntry) Retain() {
-	atomic.AddInt32(&e.refCount, 1)
+	if !e.pooled {
+		atomic.AddInt32(&e.refCount, 1)
+		return
+	}
+	for {
+		cur := atomic.LoadInt32(&e.refCount)
+		if cur <= 0 {
+			return
+		}
+		if atomic.CompareAndSwapInt32(&e.refCount, cur, cur+1) {
+			return
+		}
+	}
 }
 
 // -----------------------------------------------------------------------------
-// Release decrements the reference count and returns the entry to the pool if 0.
+// Release decrements the reference count and returns a pooled entry to EntryPool when it reaches zero.
+// Extra Release calls on already-released pooled entries are ignored safely and counted in DoubleReleaseCount().
 func (e *LogEntry) Release() {
-	if atomic.AddInt32(&e.refCount, -1) == 0 {
-		EntryPool.Put(e)
+	if !e.pooled {
+		for {
+			cur := atomic.LoadInt32(&e.refCount)
+			if cur <= 0 {
+				return
+			}
+			if atomic.CompareAndSwapInt32(&e.refCount, cur, cur-1) {
+				return
+			}
+		}
+	}
+	for {
+		cur := atomic.LoadInt32(&e.refCount)
+		if cur <= 0 {
+			doubleReleaseCount.Add(1)
+			return
+		}
+		if atomic.CompareAndSwapInt32(&e.refCount, cur, cur-1) {
+			if cur == 1 {
+				EntryPool.Put(e)
+			}
+			return
+		}
 	}
 }

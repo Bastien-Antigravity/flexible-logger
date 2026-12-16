@@ -1,7 +1,7 @@
 package models
 
 // =============================================================================
-// ESSENTIAL PROCESS: Global sync.Pool registry for zero-allocation recycling of LogEntry objects.
+// ESSENTIAL PROCESS: Global sync.Pool registry for low-allocation sync.Pool recycling of LogEntry objects.
 //
 // DATA FLOW:
 //   1. Provides synchronized object caching for LogEntry structs.

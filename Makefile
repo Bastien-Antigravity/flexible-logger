@@ -9,17 +9,17 @@ version:
 	@echo $(VERSION)
 
 verify-standalone:
-	@echo "Verifying standalone Go build & tests (GOWORK=off)..."
+	@echo "Verifying standalone Go build & race tests (GOWORK=off)..."
 	GOWORK=off go build ./...
-	GOWORK=off go test ./...
+	GOWORK=off go test -race ./...
 
 build:
 	@echo "Building repository (version $(VERSION))..."
 	@if [ -f "go.mod" ]; then go build ./...; fi
 
 test:
-	@echo "Running tests (version $(VERSION))..."
-	@if [ -f "go.mod" ]; then go test -v ./...; fi
+	@echo "Running race tests (version $(VERSION))..."
+	@if [ -f "go.mod" ]; then go test -v -race ./...; fi
 
 clean:
 	@echo "Cleaning build artifacts..."

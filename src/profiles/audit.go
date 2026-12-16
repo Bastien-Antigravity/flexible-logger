@@ -1,13 +1,13 @@
 package profiles
 
 // =============================================================================
-// ESSENTIAL PROCESS: Audit logging profile enforcing strict synchronous file and network delivery without sampling.
+// ESSENTIAL PROCESS: Audit logging profile enforcing synchronous fsync-backed local file persistence and blocking TCP stream delivery without sampling.
 //
 // DATA FLOW:
-//   1. Initializes synchronous Console and local File sinks.
+//   1. Initializes synchronous Console and fsync-enabled (SyncOnWrite) local RollingFileWriter sinks.
 //   2. Connects to log-server in blocking mode (ModeIndefinite).
 //   3. Wraps connection in synchronous WriterSink with Cap'n Proto serializer.
-//   4. Combines into MultiSink and returns fully synchronous audit logger.
+//   4. Combines destinations via BuildLogger with 100% sampling (1.0).
 //
 // KEY PARAMETERS:
 //   - name: Service or component name.
@@ -16,77 +16,42 @@ package profiles
 // =============================================================================
 
 import (
-	"fmt"
-	"os"
-	"path/filepath"
-
-	"github.com/Bastien-Antigravity/flexible-logger/src/engine"
-	"github.com/Bastien-Antigravity/flexible-logger/src/factory"
-	"github.com/Bastien-Antigravity/flexible-logger/src/helpers"
 	"github.com/Bastien-Antigravity/flexible-logger/src/interfaces"
 	"github.com/Bastien-Antigravity/flexible-logger/src/models"
-	"github.com/Bastien-Antigravity/flexible-logger/src/serializers"
-	"github.com/Bastien-Antigravity/flexible-logger/src/sink"
-	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/conn_manager"
 
 	distributed_config "github.com/Bastien-Antigravity/distributed-config"
 )
 
 // -----------------------------------------------------------------------------
-// NewAuditLogger creates a strictly reliable logger for audit trails:
+// NewAuditLogger creates a synchronous logger for local crash-durable audit trails:
 // - Console output (Sync)
-// - Local file (Sync)
-// - Network (Sync / Blocking) -> Ensures server receipt before returning
-// - Notif (Async)
+// - Local file (Sync + fsync on every write, with /tmp/emergency_audit.log fallback)
+// - Network (Sync / Blocking socket write with ModeIndefinite reconnects; note: one-way TCP stream without remote server-ACK)
+// - Notif (Local or Async Remote)
 func NewAuditLogger(name string, config *distributed_config.Config, useLocalNotif bool) interfaces.Logger {
-	// 1. Console (Sync)
-	consoleSink := sink.NewConsoleSink()
-	sinks := []interfaces.Sink{consoleSink}
-
-	// 2. File (Sync)
-	logPath := helpers.GetLogPath(name)
-	if f, err := sink.NewRollingFileWriter(logPath, 10*1024*1024, 5); err == nil {
-		fileSink := sink.NewWriterSink(f, serializers.NewTextSerializer())
-		sinks = append(sinks, fileSink)
-	} else {
-		emergencyPath := filepath.Join(os.TempDir(), "emergency_audit.log")
-		fmt.Fprintf(os.Stderr, "[LOGGER-AUDIT-ERROR] AuditLogger: Failed to open primary audit log %s: %v, attempting emergency audit fallback at %s\n", logPath, err, emergencyPath)
-		if ef, eErr := sink.NewRollingFileWriter(emergencyPath, 10*1024*1024, 2); eErr == nil {
-			fileSink := sink.NewWriterSink(ef, serializers.NewTextSerializer())
-			sinks = append(sinks, fileSink)
-		} else {
-			fmt.Fprintf(os.Stderr, "[LOGGER-AUDIT-ERROR] AuditLogger: CRITICAL: Emergency audit log %s also failed: %v, falling back to console sink\n", emergencyPath, eErr)
-		}
-	}
-
-	// 3. Network (Sync / Blocking)
-	if lsCap, ok := resolveServerCap(config, "log_server"); ok {
-		nm := conn_manager.NewCriticalStrategy(nil)
-		attachNetworkReconnectErrorHandler(name, nm)
-
-		// Use Connect with ModeIndefinite for Audit trail
-		conn := nm.Connect(&lsCap.IP, &lsCap.Port, publicIPPtr(config), "auto-hello:"+name, conn_manager.ModeIndefinite)
-
-		// IMPORTANT: Wrap directly in WriterSink WITHOUT an AsyncSink wrapper.
-		// This makes the log.Info() call WAIT for the socket write to complete.
-		networkSink := sink.NewWriterSink(conn, serializers.NewCapnpSerializer())
-		sinks = append(sinks, networkSink)
-	} else {
-		fmt.Fprintf(os.Stderr, "AuditLogger: CRITICAL: Missing or invalid 'log_server' capability in config for service %q - remote audit trail DISABLED\n", name)
-	}
-
-	// Combine
-	multi := sink.NewMultiSink(sinks...)
-
-	// 4. Engine
-	// Audit logs NEVER use sampling (1.0 rate)
-	logger := factory.CreateLogEngine(name, models.LevelInfo, multi, true, 1.0).(*engine.LogEngine)
-
-	// 5. Notifier (Initialized independently of log_server)
-	if !useLocalNotif {
-		if _, ok := resolveServerCap(config, "notif_server"); !ok {
-			fmt.Fprintf(os.Stderr, "AuditLogger: WARNING: Missing or invalid 'notif_server' capability in config for service %q - remote security alerts DISABLED\n", name)
-		}
-	}
-	return attachNotifier(name, config, useLocalNotif, logger)
+	return BuildLogger(ProfileSpec{
+		Name:              name,
+		ProfileLabel:      "AuditLogger",
+		Config:            config,
+		Level:             models.LevelInfo,
+		CollectCallerInfo: true,
+		SamplingRate:      1.0,
+		Console: ConsoleSpec{
+			Enabled: true,
+		},
+		File: FileSpec{
+			Enabled:           true,
+			SyncOnWrite:       true,
+			EmergencyFallback: true,
+		},
+		Network: NetworkSpec{
+			Enabled:          true,
+			Strategy:         NetworkStrategyCritical,
+			BlockingConnect:  true,
+			WarnOnMissingCap: true,
+		},
+		UseLocalNotif:       useLocalNotif,
+		EnableRemoteNotif:   true,
+		WarnMissingNotifCap: true,
+	})
 }

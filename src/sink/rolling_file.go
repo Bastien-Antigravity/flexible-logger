@@ -27,13 +27,23 @@ var _ io.WriteCloser = (*RollingFileWriter)(nil)
 
 // RollingFileWriter implements io.WriteCloser with size-based rotation.
 type RollingFileWriter struct {
-	mu         sync.Mutex
-	filePath   string
-	maxBytes   int64
-	maxBackups int
-	file       *os.File
-	curSize    int64
-	closed     bool
+	mu          sync.Mutex
+	filePath    string
+	maxBytes    int64
+	maxBackups  int
+	file        *os.File
+	curSize     int64
+	closed      bool
+	syncOnWrite bool
+}
+
+// -----------------------------------------------------------------------------
+
+// SetSyncOnWrite controls whether each Write() calls file.Sync() (fsync) for local crash durability.
+func (w *RollingFileWriter) SetSyncOnWrite(enabled bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.syncOnWrite = enabled
 }
 
 // -----------------------------------------------------------------------------
@@ -103,6 +113,11 @@ func (w *RollingFileWriter) Write(p []byte) (int, error) {
 
 	n, err := w.file.Write(p)
 	w.curSize += int64(n)
+	if err == nil && w.syncOnWrite {
+		if syncErr := w.file.Sync(); syncErr != nil {
+			return n, syncErr
+		}
+	}
 	return n, err
 }
 

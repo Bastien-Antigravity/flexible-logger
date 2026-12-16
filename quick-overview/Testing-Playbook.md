@@ -27,7 +27,7 @@ This playbook outlines the testing architecture, validation strategies, mock inf
 | **Serializers** | Unit | Round-trip fidelity of canonical SSoT Cap'n Proto (`microservice-toolbox`) and JSON serialization across all 12 log levels, plus 8-column `TextSerializer` CR/LF newline escaping. |
 | **Concurrency** | Integration | Race condition testing in asynchronous logging paths using the `-race` detector. |
 | **Network Resilience** | Integration | Connectivity to mock servers, automatic reconnection logic, backoff strategies. |
-| **Performance** | Benchmark | Throughput verification (logs/sec) for zero-allocation performance goals. |
+| **Performance** | Benchmark | Throughput and allocation verification (`go test -bench=. -benchmem`) for low-allocation pooling and serializer budgets. |
 | **Error Handling** | Unit | Graceful reporting of internal failures (sink/notifier closure errors) via `error_handler`. |
 
 ---
@@ -38,7 +38,7 @@ To ensure extreme reliability and memory-safety, the test suite covers five core
 
 1.  **Engine Logic**: Validates log level filtering, metadata enrichment pipelines, and internal pool retrieval mechanics.
 2.  **Sinks & Notifiers**: Assures accurate packet routing to OS stdout, local files, and remote network destinations.
-3.  **Serialization**: Guarantees zero-allocation, high-fidelity mapping of log structures to Cap'n Proto binary and JSON structures.
+3.  **Serialization**: Guarantees low-allocation, high-fidelity mapping of log structures to Cap'n Proto binary, JSON, and 8-column text formats.
 4.  **Network Resilience**: Verifies connection strategies, backoff timers, and profile-specific retry presets (Standard, Critical, Performance).
 5.  **Concurrency & Race Conditions**: Stress-tests non-blocking asynchronous channels and synchronization patterns under severe thread contention.
 
@@ -80,7 +80,7 @@ Integration tests verify proper coordination between the logger and the wider mi
 *   **Resilience and Backoffs**: Tests how logger sinks react to connection closures, network interruptions, and recovery sweeps driven by the `microservice-toolbox` networking manager.
 
 ### 3. Verification & Benchmarking
-*   **Zero-Allocation Benchmarking**: Enforces the zero-allocation goal using standard Go benchmark parameters.
+*   **Low-Allocation Benchmarking**: Measures `ns/op`, `B/op`, and `allocs/op` via `go test -bench=. -benchmem ./src/engine ./src/serializers` (`BenchmarkLogEngine_NoSampling`, `BenchmarkLogEngine_AsyncSink`, `BenchmarkTextSerializer`, `BenchmarkJSONSerializer`, `BenchmarkCapnpSerializer`).
 *   **Ecosystem Mocking**: Employs in-memory, thread-safe mock servers to simulate heavy backpressure and connectivity drops.
 
 ---
@@ -142,7 +142,7 @@ go run cmd/see-console-output/example_text_output.go
 
 ## Continuous Integration Quality Gates
 
-The `flexible-logger` CI pipeline (`.github/workflows/ci.yml`, delegated to `Bastien-Antigravity/fleet-operation-brain/.github/workflows/master-ci.yml@develop`) executes automated quality checks on every push:
-1.  **Code Sanitization**: Runs the ecosystem standard `golangci-lint` to enforce style guidelines.
-2.  **Strict Verification Suite**: Executes all unit tests in verbose mode with the race detector enabled (`-v -race`).
-3.  **Benchmark Integrity**: Runs the 1,000,000-message throughput test to verify that memory pooling objectives are maintained under heavy concurrent pressure.
+The `flexible-logger` CI pipeline (`.github/workflows/ci.yml`, delegated to `Bastien-Antigravity/fleet-operation-brain/.github/workflows/master-ci.yml@develop`) executes automated quality checks on every push and pull request:
+1.  **Formatting & Manifest Hygiene**: Verifies `gofmt -l` cleanliness, exact Go toolchain version parity (`go 1.25.8`), absence of local `replace` directives, and `GOWORK=off go mod verify`.
+2.  **Standalone Build & Mandatory Race Suite**: Compiles all packages and executes the full test suite with the Go race detector enabled (`GOWORK=off go build ./...` and `GOWORK=off go test -v -race ./...`).
+3.  **Release Gate (`.github/workflows/release.yml`)**: Validates `VERSION.txt` tag parity and runs `GOWORK=off go test -v -race ./...` across the full repository prior to publishing artifacts.

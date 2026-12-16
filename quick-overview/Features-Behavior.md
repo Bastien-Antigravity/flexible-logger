@@ -18,15 +18,16 @@ This document details the operational behavior, profiles, metadata policies, and
 
 ## Core Features
 
-*   **Low Allocation**: Employs a robust `sync.Pool` for `LogEntry` structures to dramatically minimize Garbage Collection (GC) pressure and overhead on performance-critical paths.
-*   **Asynchronous IO**: Decouples application execution context from I/O wait times using highly-optimized background channels via `AsyncSink`.
+*   **Low Allocation**: Employs a `sync.Pool` for `LogEntry` structs to minimize Garbage Collection (GC) pressure on hot paths (note: end-to-end logging is *low-allocation*, not zero-allocation, because `fmt.Sprintf` formatting and wire serializers allocate encoded output slices; measure via `go test -bench=. -benchmem ./src/engine ./src/serializers`).
+*   **Asynchronous Non-Blocking Caller I/O**: Decouples application execution context from downstream file/socket I/O wait times using bounded Go channels via `AsyncSink` (synchronized internally with lightweight mutex/atomic guards).
 *   **Structured & Binary Formats**: Implements native Cap'n Proto serialization (supporting full 12-level ecosystem parity) as well as standard structured JSON for Kubernetes collection.
-*   **Network Resilience**: Integrates directly with the ecosystem's `conn_manager` connection resilience strategies (Critical, Standard, Performance) to ensure robust TCP communication.
-*   **Decoupled Alerts & Notifications**: High-severity errors and warnings bypass standard logging pipelines, flowing through the asynchronous `RemoteNotifier` or custom programmatic `LocalNotifier` queues.
-*   **Throttled Buffer-Drop Alerting**: When async buffers saturate under log bursts (`DropNewest` policy), drops increment atomic drop counters (`DroppedCount()`) and emit throttled warning notifications (default 60s window) with `#telegram` tags to avoid overwhelming `notif-server` or Telegram operators.
-*   **Bounded Graceful Shutdown**: `AsyncSink.Close()` guarantees termination within a bounded drain timeout (default 2s), preventing microservices from hanging during shutdown if downstream network sinks stall.
+*   **Network Resilience**: Integrates directly with the ecosystem's `conn_manager` connection resilience strategies (Critical, Standard, Performance) over SafeSocket TCP (`auto-hello`).
+*   **Decoupled Alerts & Notifications**: High-severity errors and warnings bypass standard logging pipelines, flowing through the asynchronous `RemoteNotifier` (with throttled drop alerts) or lock-synchronized programmatic `LocalNotifier` queues.
+*   **Throttled Buffer-Drop Alerting**: When async buffers saturate under log bursts (`DropNewest` policy), drops release ownership (`entry.Release()`), increment atomic drop counters (`DroppedCount()`), and emit throttled warning notifications (default 60s window) with `#telegram` tags without holding sink locks across callbacks.
+*   **Bounded Graceful Shutdown**: `AsyncSink.Close()` and `RemoteNotifier.Close()` enforce a configurable drain timeout (default 2s), fast-aborting remaining queued items on timeout and distinguishing clean drain (`nil`), confirmed worker abort (`ErrDrainTimeoutAborted` / `ErrNotifierDrainTimeout`), and uninterruptible stalled downstream sinks (`ErrWorkerShutdownStalled` / `ErrNotifierWorkerStalled`).
 *   **Single Source of Truth (SSoT) Wire Schemas**: Cap'n Proto wire schemas (`logger.capnp`, `notifier.capnp`) are consumed directly from `microservice-toolbox/go/pkg/schemas/{logger,notifier}`, guaranteeing byte-level cross-service and cross-language parity.
-*   **Resilient Audit Logging**: `NewAuditLogger` enforces synchronous dual-destination logging with an emergency fallback file (`emergency_audit.log`) in temporary storage and loud stderr diagnostics if the target log directory cannot be opened.
+*   **Local Crash-Durable Audit Logging**: `NewAuditLogger` enforces 100% sampling (`1.0`), synchronous `fsync` (`SyncOnWrite`) local file persistence with an emergency fallback file (`emergency_audit.log`) in temporary storage, observable `WriterSink.WriteErrors()`, and blocking `ModeIndefinite` TCP stream writes.
+*   **Declarative Profile Assembly**: All 8 preset profiles are composed via `profiles.BuildLogger(ProfileSpec{...})`, allowing custom topologies without adding bespoke constructors.
 *   **Smart Metadata Enrichment**: Cached static fields (like `Hostname` and `ProcessID`) are embedded at zero cost, while caller details (file/line) are dynamically collected based on active log levels.
 *   **Probabilistic Log Sampling**: Implements smart sampling to handle high-traffic environments gracefully, ensuring non-critical lines are dropped safely while guaranteed delivery is enforced for all errors. Supports atomic runtime updates via `SetSamplingRate(rate float64)`.
 *   **Real-Time Inspection & Control**: Exposes thread-safe `GetLevel()` access and atomic/synchronized runtime updates via `SetLevel(level)`, `SetCallerSkip(skip)`, and `SetSamplingRate(rate)`.
@@ -42,9 +43,9 @@ The logger provides pre-packaged profiles engineered for specific operational en
 | **Developer** | **No** | Local Coding | Synchronous | Human Text | Disabled | **Never Drops** |
 | **Standard** | **Yes** | Staging / Prod | Mixed (Sync File/Console + Async Net) | Human Text | **Enabled** (Async) | **Zero Local Loss** (Drops Net on Saturation) |
 | **Cloud Native**| **Yes** | Kubernetes/Cloud | Fully Async | **JSON** | **Enabled** (Async) | **Best Effort** (Drops on Saturation) |
-| **Audit** | **Yes** | Compliance/Legal | **Blocking** | Human Text | **Enabled** (**Blocking**) | **Never Drops Locally / Blocks Socket Write** |
-| **High Perf** | **Yes** | High Load | Async Net | *None* | **Enabled** (Async) | **Best Effort** (Drops on Saturation) |
-| **No Lock** | **Yes** | Concurrency | Fully Async | Human Text | **Enabled** (Async) | **Best Effort** (Drops All) |
+| **Audit** | **Yes** | Local Durable Audit | **Blocking (`fsync` + TCP)** | Human Text | **Enabled** (**Blocking**) | **Local `fsync` / Blocks Socket Write (No Server-ACK)** |
+| **High Perf** | **Yes** | High Load | Async Net (SafeSocket TCP) | *None* | **Enabled** (Async) | **Best Effort** (Drops on Saturation) |
+| **Async** | **Yes** | High Concurrency | Fully Async (Non-Blocking Caller) | Human Text | **Enabled** (Async) | **Best Effort** (Drops All on Saturation) |
 | **Minimal** | **No** | Simple CLIs | Async | *None* | Disabled | **Best Effort** (Drops Console) |
 | **Notif Logger** | **Yes** | Real-time Apps | Fully Async | Human Text | **Enabled** (Async) | **Local Reaction Queue** |
 
@@ -54,7 +55,7 @@ The logger provides pre-packaged profiles engineered for specific operational en
 
 `flexible-logger` delegates underlying connection and recovery mechanisms to standard `microservice-toolbox` presets:
 
-*   **Critical Strategy (Audit Profile)**: Implements **Indefinite Retry** mode with exponential backoff and randomized jitter. It guarantees that compliant audit trails are maintained, blocking standard processing if the network endpoint becomes unreachable until a connection is restored.
+*   **Critical Strategy (Audit Profile)**: Implements **Indefinite Retry** mode with exponential backoff and randomized jitter (`ModeIndefinite`). It blocks caller writes while reconnecting to `log-server` over TCP; note that `log-server` uses a one-way framed stream without per-record application ACKs, so crash durability is provided locally via per-write `fsync` (`SyncOnWrite`).
 *   **Standard Strategy (Default)**: Combines robust backoff rules with a maximum recovery wait-cap (2.0s), striking a clean balance between networking reliability and overall system responsiveness.
 *   **Performance Strategy (High-Perf)**: Optimized strictly for high-throughput, low-latency applications, using aggressive timeouts and fail-fast policies.
 
@@ -76,14 +77,14 @@ logger := profiles.NewStandardLogger("my-service", config, false)
 // 2. Cloud Native Profile (Emits structured JSON to stdout for container collectors)
 logger := profiles.NewCloudLogger("my-service", config, false)
 
-// 3. Audit Profile (Strict legal compliance - enforces synchronous local file writes and blocking network socket delivery)
+// 3. Audit Profile (Synchronous local fsync file writes + blocking ModeIndefinite TCP stream)
 logger := profiles.NewAuditLogger("my-service", config, false)
 
-// 4. High Performance Profile (Low overhead - network delivery only, skips local files)
+// 4. High Performance Profile (Low overhead - async SafeSocket TCP network delivery only, skips local files)
 logger := profiles.NewHighPerfLogger("my-service", config, false)
 
-// 5. No Lock Profile (Designed for extreme concurrency, lock-free pathways, Cap'n Proto binary formats)
-logger := profiles.NewNoLockLogger("my-service", config, false)
+// 5. Async Profile (Fully asynchronous non-blocking caller pathways across console, file, and Cap'n Proto network)
+logger := profiles.NewAsyncLogger("my-service", config, false)
 
 // 6. Notif Logger (Enables real-time error reactions via custom programmatic channels)
 notifLogger := profiles.NewNotifLogger("my-service", config, true)
@@ -126,7 +127,7 @@ When asynchronous buffer queues (`AsyncSink`) saturate under severe logging spik
 2.  **Atomic CAS Rate Throttling**: To prevent buffer overflow bursts from triggering alert storms (e.g. hundreds of thousands of Telegram messages or `notif-server` floods), alerting is gated by an atomic compare-and-swap timestamp check (`lastAlertNano`).
     *   **Default Window**: 60 seconds (`dropAlertInterval`). Configurable via `SetDropAlertInterval(d time.Duration)`.
     *   **Aggregation**: Computes total drops within the elapsed window (`droppedInWindow = totalDropped - s.lastReportedDrop`).
-3.  **Telegram Alert Dispatch**: If a `dropNotifier` is wired (automatic across async profiles via `attachNotifier`: `NewStandardLogger`, `NewCloudLogger`, `NewHighPerfLogger`, `NewNoLockLogger`, and `NewNotifLogger`), an alert notification is dispatched asynchronously:
+3.  **Telegram Alert Dispatch**: If a `dropNotifier` is wired (automatic across async profiles via `attachNotifier`: `NewStandardLogger`, `NewCloudLogger`, `NewHighPerfLogger`, `NewAsyncLogger`, and `NewNotifLogger`), an alert notification is dispatched asynchronously outside the sink read lock:
     *   **Tags**: `[]string{"telegram"}` (routing directly to Telegram alert channels).
     *   **Severity**: `models.LevelWarning`.
     *   **Payload**: `⚠️ [<service>] AsyncSink buffer saturated: <N> log(s) dropped in window (total dropped: <M>)`.
@@ -136,11 +137,11 @@ When asynchronous buffer queues (`AsyncSink`) saturate under severe logging spik
 
 ## ⏱️ Graceful Shutdown & Bounded Drain Timeout
 
-During microservice shutdown, unbuffered log drains must never block service termination indefinitely:
+During microservice shutdown, buffered log drains must never block service termination indefinitely. Both `AsyncSink.Close()` and `RemoteNotifier.Close()` distinguish three explicit shutdown outcomes:
 
-1.  **Drain Loop**: `AsyncSink.Close()` closes the entry channel and attempts to drain pending entries to the downstream sink via a completion channel (`drained := make(chan struct{})`).
-2.  **Configurable Timeout**: By default, `drainTimeout` is set to **2.0 seconds** (`SetDrainTimeout(d time.Duration)`).
-3.  **Forced Termination on Stalls**: If the downstream sink blocks (e.g., hanging TCP socket), the timeout branch terminates the drain loop, forces downstream closure (`s.next.Close()`), and returns an error formatted as `async sink close timeout after <duration>, forced shutdown`. This guarantees the background worker unblocks and the host process can terminate cleanly.
+1.  **Clean Drain (`nil`)**: All queued entries were processed by the worker and downstream resources were closed within `drainTimeout` (default **2.0 seconds**, configurable via `SetDrainTimeout`).
+2.  **Timed Out & Aborted (`ErrDrainTimeoutAborted` / `ErrNotifierDrainTimeout`)**: The drain deadline elapsed; the `aborted` flag was raised so the worker fast-drains and releases remaining queued entries without hammering closed writers, downstream `Close()` interrupted the active write, and the worker goroutine exited within the bounded stop grace window.
+3.  **Timed Out & Stalled (`ErrWorkerShutdownStalled` / `ErrNotifierWorkerStalled`)**: The drain deadline elapsed and the downstream `Sink`/`io.WriteCloser` ignored `Close()`, leaving the worker blocked beyond the stop grace window. `Close()` returns this explicit error promptly rather than hanging the host process.
 
 ---
 
@@ -154,10 +155,10 @@ All wire protocol schemas (`logger.capnp` and `notifier.capnp`) follow the ecosy
 
 ---
 
-## 🛡️ Audit Logger Resilience & Fallback
+## 🛡️ Audit Logger Semantics & Local Durability
 
-The `Audit` profile (`NewAuditLogger`) provides strict legal compliance and non-repudiation:
+The `Audit` profile (`NewAuditLogger`) provides **synchronous local crash-durable audit persistence** paired with blocking remote streaming:
 
-*   **Blocking Semantics**: Enforces synchronous local file writes and blocking TCP socket delivery (`ModeIndefinite` retry strategy).
-*   **Emergency Fallback File**: If opening the primary audit log file fails (e.g. missing target directory, permission denial), it logs a diagnostic message `[LOGGER-AUDIT-ERROR]` to `os.Stderr` and automatically falls back to an emergency file in temporary storage (`filepath.Join(os.TempDir(), "emergency_audit.log")`).
-*   **Dual Destinations**: Binds both console, audit file, and blocking remote network sink via `MultiSink`, ensuring audit records are preserved even under network partition.
+*   **Local `fsync` Durability (`SyncOnWrite`)**: Calls `file.Sync()` on every local audit log write so records survive OS crashes and power loss once `Write()` returns.
+*   **Emergency Fallback File**: If opening the primary audit log file fails (e.g. missing target directory, permission denial), it logs a diagnostic message `[LOGGER-AUDIT-ERROR]` to `os.Stderr` and automatically falls back to an `fsync`-enabled emergency file (`filepath.Join(os.TempDir(), "emergency_audit.log")`).
+*   **Blocking TCP Delivery (No Distributed Server-ACK)**: Writes directly through `WriterSink` over a `ModeIndefinite` SafeSocket TCP connection without an `AsyncSink` buffer and with 100% sampling (`1.0`). Because `log-server` uses a one-way framed stream without per-record application ACKs and `interfaces.Logger` methods do not return errors, **remote server persistence is best-effort TCP transmission** (write failures are counted via `WriterSink.WriteErrors()` and reported to `os.Stderr`). For strict distributed financial non-repudiation, persist authoritative transaction records in TimescaleDB / NATS JetStream rather than the observability log stream.

@@ -90,11 +90,11 @@ The central entry point for all logging calls:
 ### 2. Sinks Pipeline
 All logs flow from the `LogEngine` through standard sink pipelines:
 *   **`WriterSink`**: Wraps standard writers (like Console or Files). Serializes logs (e.g., into Cap'n Proto bytes) and executes the write.
-*   **`AsyncSink`**: Decouples active execution threads from blocking I/O using highly-optimized buffered channels.
-    *   **Drop Policy**: Drops newest incoming logs on buffer saturation (`DropNewest`), immediately recycling memory via `entry.Release()`.
+*   **`AsyncSink`**: Decouples caller goroutines from blocking I/O using bounded Go channels.
+    *   **Drop Policy**: Drops newest incoming logs on buffer saturation (`DropNewest`), immediately releasing the read lock and recycling memory via `entry.Release()` before emitting alerts.
     *   **Drop Accounting**: Increments an atomic drop counter accessible via `DroppedCount() uint64`.
-    *   **Throttled Telegram Alerting**: Under sustained pressure, emits an aggregated warning alert tagged `telegram` (default 60s window) through the configured `dropNotifier` to alert operators without flooding channels.
-    *   **Bounded Drain Timeout**: On `Close()`, drains buffered items with a default 2.0s bounded timeout, forcefully terminating downstream blocking sinks if the worker stalls.
+    *   **Throttled Telegram Alerting**: Under sustained pressure, emits an aggregated warning alert tagged `telegram` (default 60s window) through the configured `dropNotifier` to alert operators without flooding channels or deadlocking concurrent setters.
+    *   **Bounded Drain Timeout & Fast Abort**: On `Close()`, drains buffered items within a default 2.0s timeout. On timeout, sets an abort flag so the worker fast-releases remaining buffered entries without writing to a closed sink, closes downstream sinks, and distinguishes confirmed abort (`ErrDrainTimeoutAborted`) from an uninterruptible stalled worker (`ErrWorkerShutdownStalled`).
 *   **`MultiSink`**: Supports fan-out operations, distributing log payloads synchronously/asynchronously across multiple underlying sinks (e.g., local console logging combined with remote network logging).
 
 ### 3. Connection Management & Canonical Schemas SSoT
@@ -106,5 +106,5 @@ In alignment with modern microservice standards, the logger delegates underlying
 ### 4. Notifiers Subsystem
 A specialized pathway for high-importance telemetry (such as Warnings or Critical Errors):
 *   **Decoupled Path**: Avoids the standard sink queues to guarantee low latency.
-*   **`RemoteNotifier`**: Employs a dedicated TCP profile (`tcp-hello`) for sending alerts to target monitor processes, serializing payloads using standard Cap'n Proto schemas.
-*   **`LocalNotifier`**: Pipes alerts to Go channels in-process, allowing local applications to react dynamically to error states.
+*   **`RemoteNotifier`**: Employs a dedicated TCP profile (`auto-hello`) for sending alerts to `notif-server`, serializing payloads using canonical Cap'n Proto schemas, with throttled overflow alerts and bounded drain/abort shutdown.
+*   **`LocalNotifier`**: Pipes alerts to caller-owned Go channels in-process using non-blocking sends synchronized under `sync.RWMutex`, preventing `send on closed channel` panics when callers unbind and close their queue.

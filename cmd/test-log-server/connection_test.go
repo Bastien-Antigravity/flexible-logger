@@ -6,7 +6,7 @@ package main
 // DATA FLOW:
 //   1. Spawns loopback mock server absorbing hello handshakes.
 //   2. Configures distributed_config capabilities for log_server.
-//   3. Dispatches logs via NoLock and HighPerf logger profiles.
+//   3. Dispatches logs via Async and HighPerf logger profiles.
 //   4. Measures delivery throughput and connection resilience.
 //
 // KEY PARAMETERS:
@@ -91,7 +91,7 @@ func TestLogServerConnection(t *testing.T) {
 
 	// Initialize Logger - This will attempt to connect
 	// Note: If the server is not running, this might fail depending on retry policy
-	logger := profiles.NewNoLockLogger("TestLogServer", distConf, false)
+	logger := profiles.NewAsyncLogger("TestLogServer", distConf, false)
 	defer logger.Close()
 
 	// Send a few messages

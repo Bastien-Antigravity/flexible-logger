@@ -15,50 +15,33 @@ package profiles
 // =============================================================================
 
 import (
-	"fmt"
-	"os"
-
-	"github.com/Bastien-Antigravity/flexible-logger/src/engine"
-	"github.com/Bastien-Antigravity/flexible-logger/src/factory"
 	"github.com/Bastien-Antigravity/flexible-logger/src/interfaces"
 	"github.com/Bastien-Antigravity/flexible-logger/src/models"
-	"github.com/Bastien-Antigravity/flexible-logger/src/serializers"
-	"github.com/Bastien-Antigravity/flexible-logger/src/sink"
-	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/conn_manager"
 
 	distributed_config "github.com/Bastien-Antigravity/distributed-config"
 )
 
 // -----------------------------------------------------------------------------
 // NewHighPerfLogger creates a high performance logger with:
-// - Network (Async)
+// - Network (Async Cap'n Proto over SafeSocket TCP, 16384 buffer; falls back to console if unconfigured)
 // - Notif (Async)
 func NewHighPerfLogger(name string, config *distributed_config.Config, useLocalNotif bool) interfaces.Logger {
-	// 1. Network (Async)
-	nm := conn_manager.NewPerformanceStrategy(nil)
-	attachNetworkReconnectErrorHandler(name, nm)
-
-	var asyncNetSink *sink.AsyncSink
-	var networkSink interfaces.Sink
-
-	if lsCap, ok := resolveServerCap(config, "log_server"); ok {
-		conn := nm.Connect(&lsCap.IP, &lsCap.Port, publicIPPtr(config), "auto-hello:"+name, conn_manager.ModeNonBlocking)
-		if conn != nil {
-			ns := sink.NewWriterSink(conn, serializers.NewCapnpSerializer())
-			asyncNetSink = sink.NewAsyncSink(ns, 16384) // Larger buffer
-			attachAsyncNetworkErrorHandler(name, asyncNetSink)
-			networkSink = asyncNetSink
-		}
-	}
-
-	if networkSink == nil {
-		fmt.Fprintf(os.Stderr, "HighPerfLogger: log_server connection failed or config missing, falling back to console sink\n")
-		networkSink = sink.NewConsoleSink()
-	}
-
-	// 2. Engine
-	logger := factory.CreateLogEngine(name, models.LevelInfo, networkSink, false, 1.0).(*engine.LogEngine)
-
-	// 3. Notifier + throttled drop alerts
-	return attachNotifier(name, config, useLocalNotif, logger, asyncNetSink)
+	return BuildLogger(ProfileSpec{
+		Name:              name,
+		ProfileLabel:      "HighPerfLogger",
+		Config:            config,
+		Level:             models.LevelInfo,
+		CollectCallerInfo: false,
+		SamplingRate:      1.0,
+		Console: ConsoleSpec{
+			FallbackOnly: true,
+		},
+		Network: NetworkSpec{
+			Enabled:     true,
+			AsyncBuffer: 16384,
+			Strategy:    NetworkStrategyPerformance,
+		},
+		UseLocalNotif:     useLocalNotif,
+		EnableRemoteNotif: true,
+	})
 }

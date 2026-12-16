@@ -27,6 +27,7 @@ import (
 
 	"github.com/Bastien-Antigravity/flexible-logger/src/error_handler"
 	"github.com/Bastien-Antigravity/flexible-logger/src/models"
+	"github.com/Bastien-Antigravity/flexible-logger/src/notifier"
 	"github.com/Bastien-Antigravity/flexible-logger/src/sink"
 )
 
@@ -107,8 +108,15 @@ func (l *LogEngine) dispatchEntry(e *models.LogEntry, level models.Level, msg st
 			Message: msg,
 			Level:   level.String(),
 		}
-		if err := l.Notifier.Notify(n); err != nil && err.Error() != "no local queue bound" {
-			error_handler.ReportInternalError(l.Name, "notifier", err, msg)
+		if err := l.Notifier.Notify(n); err != nil {
+			switch {
+			case errors.Is(err, notifier.ErrNoLocalQueue) || err.Error() == notifier.ErrNoLocalQueue.Error():
+				// Expected when local queue has not been bound yet
+			case errors.Is(err, notifier.ErrNotifierBufferFull):
+				error_handler.ReportTransientReconnectWarning(l.Name, "notifier.BufferOverflow", err, 10*time.Second)
+			default:
+				error_handler.ReportInternalError(l.Name, "notifier", err, msg)
+			}
 		}
 	}
 }

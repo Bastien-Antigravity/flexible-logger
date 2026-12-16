@@ -44,36 +44,12 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
+          go-version: '1.25.8'
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
-      - name: Resolve Sibling Dependencies
-        shell: bash
-        run: |
-          if [ -f "go.mod" ]; then
-            dropped_replace=false
-            while IFS= read -r line; do
-              target=$(echo "$line" | awk '{print $NF}')
-              mod=$(echo "$line" | awk '{print $1}')
-              repo_dir=$(basename "$target")
-              if [ ! -d "$target" ]; then
-                echo "Cloning missing sibling dependency: $repo_dir into $target..."
-                git clone --depth 1 "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/Bastien-Antigravity/$repo_dir.git" "$target" 2>/dev/null || true
-              fi
-              if [ ! -d "$target" ]; then
-                echo "Target $target still missing, dropping replace directive for $mod"
-                go mod edit -dropreplace "$mod"
-                dropped_replace=true
-              fi
-            done < <(grep -E '=> \.\./' go.mod || true)
-            if [ "$dropped_replace" = true ]; then
-              GOWORK=off go mod tidy
-            fi
-          fi
 
       - name: Build Shared Libraries
         shell: bash
@@ -99,10 +75,10 @@ jobs:
             fi
           done
 
-      - name: Run Unit Tests
+      - name: Run Unit & Integration Tests (Race Detector)
         shell: bash
         run: |
-          GOWORK=off go test ./src/...
+          GOWORK=off go test -v -race ./...
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

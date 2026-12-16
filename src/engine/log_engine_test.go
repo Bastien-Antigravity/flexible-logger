@@ -574,8 +574,28 @@ func BenchmarkLogEngine_NoSampling(b *testing.B) {
 		SamplingRate:      1.0,
 	}
 
+	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		engine.Info("Benchmark message %d", i)
+	}
+}
+
+func BenchmarkLogEngine_AsyncSink(b *testing.B) {
+	mockSink := &MockSink{}
+	asyncSink := sink.NewAsyncSink(mockSink, 16384)
+	defer asyncSink.Close()
+
+	engine := &LogEngine{
+		Sink:              asyncSink,
+		Level:             models.LevelInfo,
+		CollectCallerInfo: false,
+		SamplingRate:      1.0,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		engine.Info("Benchmark async message %d", i)
 	}
 }

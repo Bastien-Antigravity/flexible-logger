@@ -19,7 +19,7 @@ tags:
 
 A high-performance, low-allocation (sync.Pool recycled), asynchronous logging library for Go, designed for distributed systems. 
 
-**v0.0.1 (Production Ready)**: Features hardened memory management, canonical Single Source of Truth (SSoT) Cap'n Proto schemas from `microservice-toolbox`, unified caller stack depth attribution across `Log()` and severity helpers (`logInternal`), atomic runtime controls (`SetLevel`, `SetCallerSkip`, `SetSamplingRate`), observable async buffer drop accounting (`AsyncSink.DroppedCount()`, `LocalNotifier.DroppedCount()`, `RemoteNotifier.DroppedCount()`), rate-throttled Telegram buffer-drop alerting, bounded graceful shutdown drain timeout, `RollingFileWriter` rename-failure preservation, `TextSerializer` CR/LF newline escaping, resilient audit logging with emergency file fallback, and verified concurrency safety.
+**v0.0.1 (Production Ready)**: Features hardened `sync.Pool` ownership guards (`LogEntry.Retain`/`Release` underflow protection), canonical Single Source of Truth (SSoT) Cap'n Proto schemas from `microservice-toolbox`, unified caller stack depth attribution across `Log()` and severity helpers (`logInternal`), atomic runtime controls (`SetLevel`, `SetCallerSkip`, `SetSamplingRate`), observable async buffer drop accounting (`AsyncSink.DroppedCount()`, `LocalNotifier.DroppedCount()`, `RemoteNotifier.DroppedCount()`), rate-throttled Telegram buffer-drop alerting, bounded graceful shutdown drain timeout with fast-abort and stalled-worker reporting (`ErrDrainTimeoutAborted` / `ErrWorkerShutdownStalled`), lock-synchronized `LocalNotifier` channel lifecycle, `RollingFileWriter` rename-failure preservation & opt-in `SyncOnWrite` (`fsync`), `TextSerializer` CR/LF newline escaping, declarative `ProfileSpec` / `BuildLogger` assembly, and race-verified concurrency safety.
 
 ## 📖 Documentation Directory Map
 
@@ -74,22 +74,29 @@ logger := profiles.NewStandardLogger("my-service", config, false)
 // 2. Cloud Native (JSON for Kubernetes)
 logger := profiles.NewCloudLogger("my-service", config, false)
 
-// 3. Audit (Strict Compliance - Blocking)
+// 3. Audit (Synchronous Local fsync + Blocking TCP Stream)
 logger := profiles.NewAuditLogger("my-service", config, false)
 
-// 4. High Perf (Network Only)
+// 4. High Perf (Async SafeSocket TCP Network Only)
 logger := profiles.NewHighPerfLogger("my-service", config, false)
 
-// 5. No Lock (Async Text File + Async Cap'n Proto Network)
-logger := profiles.NewNoLockLogger("my-service", config, false)
+// 5. Async (Fully Non-Blocking: Async Console + Async Text File + Async Cap'n Proto Network)
+logger := profiles.NewAsyncLogger("my-service", config, false)
 
 // 6. Notif Logger (Local Event Reaction)
 notifLogger := profiles.NewNotifLogger("my-service", config, true)
 notifLogger.SetLocalNotifQueue(myNotifChannel) // React to errors in-process
 
-// 7. Minimal (Simple Console)
+// 7. Minimal (Simple Async Console)
 logger := profiles.NewMinimalLogger("cli-app", false)
 
 // 8. Development (Verbose & Synchronous)
 logger := profiles.NewDevelLogger("dev-app", false)
+
+// Custom Declarative Pipeline (compose destinations, serializers, buffering, and fsync)
+custom := profiles.BuildLogger(profiles.ProfileSpec{
+	Name:    "custom-svc",
+	Console: profiles.ConsoleSpec{Enabled: true, AsyncBuffer: 512},
+	File:    profiles.FileSpec{Enabled: true, SyncOnWrite: true, JSON: true},
+})
 ```

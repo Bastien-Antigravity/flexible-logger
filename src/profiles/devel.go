@@ -14,16 +14,8 @@ package profiles
 // =============================================================================
 
 import (
-	"fmt"
-	"os"
-
-	"github.com/Bastien-Antigravity/flexible-logger/src/engine"
-	"github.com/Bastien-Antigravity/flexible-logger/src/factory"
-	"github.com/Bastien-Antigravity/flexible-logger/src/helpers"
 	"github.com/Bastien-Antigravity/flexible-logger/src/interfaces"
 	"github.com/Bastien-Antigravity/flexible-logger/src/models"
-	"github.com/Bastien-Antigravity/flexible-logger/src/serializers"
-	"github.com/Bastien-Antigravity/flexible-logger/src/sink"
 )
 
 // -----------------------------------------------------------------------------
@@ -31,25 +23,19 @@ import (
 // - Console output (Sync)
 // - Local file (Sync) - Path derived from executable or defaults
 func NewDevelLogger(name string, useLocalNotif bool) interfaces.Logger {
-	// 1. Console Sink
-	consoleSink := sink.NewConsoleSink()
-	sinks := []interfaces.Sink{consoleSink}
-
-	// 2. File Sink
-	logPath := helpers.GetLogPath(name)
-	if f, err := sink.NewRollingFileWriter(logPath, 10*1024*1024, 5); err == nil {
-		// Use TextSerializer for development logs so they are readable in the file
-		sinks = append(sinks, sink.NewWriterSink(f, serializers.NewTextSerializer()))
-	} else {
-		fmt.Fprintf(os.Stderr, "DevelLogger: Failed to open log file %s: %v, falling back to console only\n", logPath, err)
-	}
-
-	// 3. MultiSink (Fan-out)
-	multi := sink.NewMultiSink(sinks...)
-
-	// 4. Engine
-	logger := factory.CreateLogEngine(name, models.LevelDebug, multi, true, 1.0).(*engine.LogEngine)
-
-	// 5. Notifier
-	return attachNotifier(name, nil, useLocalNotif, logger)
+	return BuildLogger(ProfileSpec{
+		Name:              name,
+		ProfileLabel:      "DevelLogger",
+		Level:             models.LevelDebug,
+		CollectCallerInfo: true,
+		SamplingRate:      1.0,
+		Console: ConsoleSpec{
+			Enabled: true,
+		},
+		File: FileSpec{
+			Enabled:         true,
+			WarnOnOpenError: true,
+		},
+		UseLocalNotif: useLocalNotif,
+	})
 }

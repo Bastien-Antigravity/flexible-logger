@@ -5,7 +5,7 @@ package main
 //
 // DATA FLOW:
 //   1. Resolves log_server capability from standalone configuration.
-//   2. Establishes connection using NoLockLogger profile.
+//   2. Establishes connection using AsyncLogger profile.
 //   3. Streams batches of informational and error logs to remote daemon.
 //
 // KEY PARAMETERS:
@@ -56,7 +56,7 @@ func main() {
 // -----------------------------------------------------------------------------
 
 func test_func(distConf *distributed_config.Config) {
-	logger := profiles.NewNoLockLogger("TestLogServer", distConf, false)
+	logger := profiles.NewAsyncLogger("TestLogServer", distConf, false)
 	defer logger.Close()
 
 	// 3. Send Messages
