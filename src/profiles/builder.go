@@ -197,7 +197,8 @@ func buildNetworkSink(name, label string, cfg *distributed_config.Config, spec N
 		mode = conn_manager.ModeIndefinite
 	}
 
-	conn := nm.Connect(&lsCap.IP, &lsCap.Port, publicIPPtr(cfg), "auto-hello:"+name, mode)
+	transportID := resolveTransportIdentity(name, cfg)
+	conn := nm.Connect(&lsCap.IP, &lsCap.Port, publicIPPtr(cfg), "auto-hello:"+transportID, mode)
 	if conn == nil {
 		fmt.Fprintf(os.Stderr, "%s: Failed to initialize log_server connection for service %q\n", label, name)
 		return nil, nil

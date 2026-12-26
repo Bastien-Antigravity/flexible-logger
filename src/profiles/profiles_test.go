@@ -391,3 +391,27 @@ func TestBuildLogger_CustomDeclarativeProfile(t *testing.T) {
 	logger.Close()
 	close(ch)
 }
+
+func TestResolveTransportIdentity_UsesConcreteCommonName(t *testing.T) {
+	ragCfg := &distributed_config.Config{
+		Config: &core.Config{
+			Common: core.CommonConfig{Name: "rag-engine"},
+		},
+	}
+	if got := resolveTransportIdentity("rag_engine_server", ragCfg); got != "rag-engine" {
+		t.Fatalf("expected concrete Common.Name 'rag-engine', got %q", got)
+	}
+
+	commonCfg := &distributed_config.Config{
+		Config: &core.Config{
+			Common: core.CommonConfig{Name: "common"},
+		},
+	}
+	if got := resolveTransportIdentity("rag_engine_server", commonCfg); got != "rag_engine_server" {
+		t.Fatalf("expected generic 'common' to fall back to logger name, got %q", got)
+	}
+
+	if got := resolveTransportIdentity("squad_agent", nil); got != "squad_agent" {
+		t.Fatalf("expected nil config to preserve logger name, got %q", got)
+	}
+}

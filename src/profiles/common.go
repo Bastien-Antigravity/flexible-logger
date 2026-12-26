@@ -15,6 +15,7 @@ package profiles
 
 import (
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/Bastien-Antigravity/flexible-logger/src/engine"
@@ -52,6 +53,20 @@ func resolveServerCap(config *distributed_config.Config, key string) (serverCap,
 
 // -----------------------------------------------------------------------------
 
+// resolveTransportIdentity returns the canonical service identity for mTLS/auto-hello
+// peer authentication, preferring concrete config.Common.Name over subcommand-suffixed
+// log filenames (e.g. rag_engine_server -> rag-engine) while ignoring generic "common".
+func resolveTransportIdentity(name string, config *distributed_config.Config) string {
+	if config != nil && config.Config != nil {
+		if svc := strings.TrimSpace(config.Common.Name); svc != "" && !strings.EqualFold(svc, "common") {
+			return svc
+		}
+	}
+	return name
+}
+
+// -----------------------------------------------------------------------------
+
 func publicIPPtr(config *distributed_config.Config) *string {
 	if config != nil && config.Config != nil {
 		return &config.Common.PublicIP
@@ -82,7 +97,8 @@ func attachNotifier(name string, config *distributed_config.Config, useLocalNoti
 	}
 
 	if nsCap, ok := resolveServerCap(config, "notif_server"); ok {
-		remoteNotif := notifier.NewRemoteNotifier(&nsCap.IP, &nsCap.Port, publicIPPtr(config), name)
+		transportID := resolveTransportIdentity(name, config)
+		remoteNotif := notifier.NewRemoteNotifier(&nsCap.IP, &nsCap.Port, publicIPPtr(config), transportID)
 		logger.Notifier = remoteNotif
 		wireDropNotifier(remoteNotif)
 	}
