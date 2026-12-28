@@ -831,3 +831,81 @@ func TestWriterSink_WriteAfterClose_CountsWriteErrors(t *testing.T) {
 		t.Fatalf("Expected zero double releases on post-close Write, got delta=%d", got-beforeDouble)
 	}
 }
+
+func TestAsyncSink_BufferOverflowEmitsCanonicalWarningNotError(t *testing.T) {
+	blocker := &blockingMockSink{
+		unblock: make(chan struct{}),
+		started: make(chan struct{}),
+	}
+	asyncSink := NewAsyncSink(blocker, 1)
+	asyncSink.SetDropAlertInterval(time.Hour)
+	defer func() {
+		close(blocker.unblock)
+		_ = asyncSink.Close()
+	}()
+
+	oldStderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe failed: %v", err)
+	}
+	os.Stderr = w
+
+	e1 := models.EntryPool.Get().(*models.LogEntry)
+	e1.Reset()
+	e1.LoggerName = "warn-drop-svc"
+	_ = asyncSink.Write(e1)
+	<-blocker.started
+
+	e2 := models.EntryPool.Get().(*models.LogEntry)
+	e2.Reset()
+	e2.LoggerName = "warn-drop-svc"
+	_ = asyncSink.Write(e2)
+
+	e3 := models.EntryPool.Get().(*models.LogEntry)
+	e3.Reset()
+	e3.LoggerName = "warn-drop-svc"
+	_ = asyncSink.Write(e3)
+
+	_ = w.Close()
+	os.Stderr = oldStderr
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(r)
+	_ = r.Close()
+
+	out := buf.String()
+	if !strings.Contains(out, "WARNING") || !strings.Contains(out, "INTERNAL WARNING [AsyncSink.BufferOverflow]") {
+		t.Fatalf("expected canonical WARNING on buffer overflow, got: %q", out)
+	}
+	if strings.Contains(out, "INTERNAL ERROR") {
+		t.Fatalf("expected buffer overflow NOT to emit INTERNAL ERROR, got: %q", out)
+	}
+}
+
+func TestAsyncSink_ConcurrentWriteFlushClose_LockFreeRace(t *testing.T) {
+	mock := &MockSink{}
+	asyncSink := NewAsyncSink(mock, 64)
+	asyncSink.SetDrainTimeout(500 * time.Millisecond)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 12; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				e := models.EntryPool.Get().(*models.LogEntry)
+				e.Reset()
+				e.LoggerName = "lockfree-stress"
+				e.Message = fmt.Sprintf("g=%d i=%d", id, i)
+				_ = asyncSink.Write(e)
+				if i%25 == 0 {
+					_ = asyncSink.Flush()
+				}
+			}
+		}(g)
+	}
+
+	time.Sleep(5 * time.Millisecond)
+	_ = asyncSink.Close()
+	wg.Wait()
+}

@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/Bastien-Antigravity/flexible-logger/src/models"
+	"github.com/Bastien-Antigravity/flexible-logger/src/notifier"
 	"github.com/Bastien-Antigravity/flexible-logger/src/sink"
 )
 
@@ -444,20 +445,20 @@ func TestLogEngine_SetSamplingRate_DynamicUpdate(t *testing.T) {
 }
 
 func TestLogEngine_BackpressureAndUnboundQueue_SuppressStderr(t *testing.T) {
-	multiOnlyFull := fmt.Sprintf("multisink write errors: %s; %s", sink.ErrBufferFull.Error(), sink.ErrBufferFull.Error())
-	multiMixed := fmt.Sprintf("multisink write errors: %s; disk IO error", sink.ErrBufferFull.Error())
+	multiOnlyFull := errors.Join(sink.ErrBufferFull, sink.ErrBufferFull)
+	multiMixed := errors.Join(sink.ErrBufferFull, errors.New("disk IO error"))
 
 	if !isOnlyBufferFullErr(sink.ErrBufferFull) {
 		t.Fatal("Expected isOnlyBufferFullErr(sink.ErrBufferFull) == true")
 	}
-	if !isOnlyBufferFullErr(errors.New("multisink write errors: " + sink.ErrBufferFull.Error())) {
-		t.Fatal("Expected single MultiSink ErrBufferFull error to be suppressed")
+	if !isOnlyBufferFullErr(errors.Join(sink.ErrBufferFull)) {
+		t.Fatal("Expected single joined ErrBufferFull error to be suppressed")
 	}
-	if !isOnlyBufferFullErr(errors.New(multiOnlyFull)) {
-		t.Fatal("Expected multiple MultiSink ErrBufferFull errors to be suppressed")
+	if !isOnlyBufferFullErr(multiOnlyFull) {
+		t.Fatal("Expected multiple joined ErrBufferFull errors to be suppressed")
 	}
-	if isOnlyBufferFullErr(errors.New(multiMixed)) {
-		t.Fatal("Expected mixed MultiSink error containing disk IO failure NOT to be suppressed")
+	if isOnlyBufferFullErr(multiMixed) {
+		t.Fatal("Expected mixed joined error containing disk IO failure NOT to be suppressed")
 	}
 	if isOnlyBufferFullErr(errors.New("disk IO error")) {
 		t.Fatal("Expected unrelated error NOT to be suppressed")
@@ -482,7 +483,7 @@ func TestLogEngine_BackpressureAndUnboundQueue_SuppressStderr(t *testing.T) {
 
 	// 1. Expected ErrBufferFull & unbound local queue errors must NOT emit INTERNAL ERROR to stderr
 	mockSink := &MockSink{ErrorToReturn: sink.ErrBufferFull}
-	mockNotif := &MockNotifier{ErrorToReturn: errors.New("no local queue bound")}
+	mockNotif := &MockNotifier{ErrorToReturn: notifier.ErrNoLocalQueue}
 	eng := &LogEngine{
 		Name:         "SuppressTest",
 		Sink:         mockSink,
@@ -597,5 +598,51 @@ func BenchmarkLogEngine_AsyncSink(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		engine.Info("Benchmark async message %d", i)
+	}
+}
+
+func TestLogEngine_ZeroArgPercentLiteralAndSingleStringFastPath(t *testing.T) {
+	mockSink := &MockSink{}
+	eng := &LogEngine{
+		Sink:         mockSink,
+		Level:        models.LevelDebug,
+		Name:         "FastPathTest",
+		SamplingRate: 1.0,
+	}
+
+	// 0-arg dynamic message containing literal '%' must not suffer fmt.Sprintf %!(NOVERB) corruption
+	rawPercentMsg := "CPU 87% nominal — 100% pass"
+	infoFn := eng.Info
+	infoFn(rawPercentMsg)
+	if got := mockSink.GetLastEntry().Message; got != rawPercentMsg {
+		t.Fatalf("expected literal percent preserved, got %q", got)
+	}
+
+	// "%s" single-string fast path (used by universal-logger facade)
+	eng.Log(models.LevelWarning, "%s", "preformatted 50% literal")
+	if got := mockSink.GetLastEntry().Message; got != "preformatted 50% literal" {
+		t.Fatalf("expected %%s fast path exact string, got %q", got)
+	}
+
+	// Standard printf formatting with arguments
+	eng.Info("value=%d%%", 42)
+	if got := mockSink.GetLastEntry().Message; got != "value=42%" {
+		t.Fatalf("expected formatted 'value=42%%', got %q", got)
+	}
+}
+
+func BenchmarkLogEngine_ZeroArgFastPath(b *testing.B) {
+	mockSink := &MockSink{}
+	eng := &LogEngine{
+		Sink:              mockSink,
+		Level:             models.LevelInfo,
+		CollectCallerInfo: false,
+		SamplingRate:      1.0,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		eng.Info("Zero-arg static hot-path message")
 	}
 }

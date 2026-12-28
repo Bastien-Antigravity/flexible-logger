@@ -1,18 +1,23 @@
 package models
 
 // =============================================================================
-// ESSENTIAL PROCESS: Ecosystem log severity level enumeration and parsing routines.
+// ESSENTIAL PROCESS:
+// Ecosystem log severity level enumeration and parsing routines (canonical
+// 12-level Source of Truth: NOTSET=0 through CRITICAL=11).
 //
 // DATA FLOW:
-//   1. Defines 12 log severity level constants from LevelDebug to LevelCritical.
+//   1. Defines 12 canonical log severity level constants from LevelNotSet to LevelCritical.
 //   2. Provides Level.String() representation.
-//   3. Parses string tokens into canonical Level constants with fallback.
+//   3. Parses string tokens strictly (ParseLevelStrict) or with hot-reload fallback (ParseLevel).
 //
 // KEY PARAMETERS:
 //   - Level: Byte-sized severity enumeration.
 // =============================================================================
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 // -----------------------------------------------------------------------------
 // Level defines log levels
@@ -65,31 +70,45 @@ func (l Level) String() string {
 }
 
 // -----------------------------------------------------------------------------
-func ParseLevel(s string) Level {
-	switch strings.ToUpper(s) {
+// ParseLevelStrict parses a canonical level token and returns an error for unknown values.
+func ParseLevelStrict(s string) (Level, error) {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "NOTSET":
+		return LevelNotSet, nil
 	case "DEBUG":
-		return LevelDebug
+		return LevelDebug, nil
 	case "STREAM":
-		return LevelStream
+		return LevelStream, nil
 	case "INFO":
-		return LevelInfo
+		return LevelInfo, nil
 	case "LOGON":
-		return LevelLogon
+		return LevelLogon, nil
 	case "LOGOUT":
-		return LevelLogout
+		return LevelLogout, nil
 	case "TRADE":
-		return LevelTrade
+		return LevelTrade, nil
 	case "SCHEDULE":
-		return LevelSchedule
+		return LevelSchedule, nil
 	case "REPORT":
-		return LevelReport
+		return LevelReport, nil
 	case "WARNING":
-		return LevelWarning
+		return LevelWarning, nil
 	case "ERROR":
-		return LevelError
+		return LevelError, nil
 	case "CRITICAL":
-		return LevelCritical
+		return LevelCritical, nil
 	default:
+		return LevelNotSet, fmt.Errorf("invalid canonical log level %q", s)
+	}
+}
+
+// -----------------------------------------------------------------------------
+// ParseLevel parses a level token for live hot-reload paths, defaulting to LevelInfo
+// on unrecognized or NOTSET tokens.
+func ParseLevel(s string) Level {
+	lvl, err := ParseLevelStrict(s)
+	if err != nil || lvl == LevelNotSet {
 		return LevelInfo
 	}
+	return lvl
 }

@@ -12,36 +12,22 @@ tags:
 
 # TODO: flexible-logger
 
-## ✅ Completed Multi-Service Scenarios (Verified in `sandbox-testing`)
-- [x] **FEAT-023 End-to-End Scenarios (`sandbox-testing/02-Scenarios/go/logger_resilience_and_alerts_test.go`)**:
-  - [x] **Scenario 1**: Saturate `AsyncSink` buffer with 10k messages -> assert at most 1 warning alert dispatched within 60s throttle window with tag `#telegram` to mock `notif-server` with accurate drop count (`TestLoggerResilience_ThrottledTelegramDropAlert`).
-  - [x] **Scenario 2**: Canonical SSoT Cap'n Proto zero-copy serialization over framed TCP socket -> deserialize and assert field fidelity in `log-server` mock sink (`TestLoggerResilience_CanonicalSchemaRoundtrip`).
-  - [x] **Scenario 3**: Initiate shutdown under active logging load -> assert `Close()` terminates within the bounded drain timeout (<= 2.5s) without process hangs or leaked goroutines (`TestLoggerResilience_BoundedDrainTimeoutShutdown`).
+## ✅ Completed RC Hardening & Multi-Service Scenarios (2026-12-28)
+- [x] **Lock-Free `AsyncSink` & `RemoteNotifier` Hot Paths (`ADR-007`)**: Replaced `sync.RWMutex`/`sync.Mutex` on `Write()`/`Notify()`/`Close()` with lock-free atomic `writeState`/`sendState` (`closingBit` + in-flight enqueuer drain), `atomic.Pointer` callbacks & connection handles; eliminated the `DebloatSentinel` `[High] Concurrency Bloat` finding at `remote_notifier.go` (0 findings).
+- [x] **Engine & Serializer Hot-Path Optimizations (`ADR-007`)**: Added 0-arg (literal `%` safe) & `"%s"` zero-alloc formatting fast path in `LogEngine`, switched sampling to lock-free `math/rand/v2`, converted `MultiSink` to `errors.Join`, reduced `TextSerializer` from `24 -> 1 alloc/op` (`5,770 -> 536 ns/op`), and added `defer msg.Release()` + empty-field pointer elision in `CapnpSerializer` & `RemoteNotifier.serialize` (`7 -> 4 allocs/op`, `-58% B/op`).
+- [x] **Foundation Wiring, `AppConfig` mTLS & `LiveConfig` Endpoint Failover (`FEAT-007`)**: Deleted manual `serverCap`/`resolveServerCap`/`publicIPPtr`; bound `conn_manager.NewNetworkManager` to transport-scoped `AppConfig` (`local.<svc>.tls` + `common.tls_mode`) with `liveCapWriter` dynamic endpoint refresh on reconnect; delegated base-dir discovery to `microservice-toolbox/go/pkg/utils.GetBaseDir()` with config-first `ResolveLogPath` and `ParseLevelStrict`.
+- [x] **Canonical 8-Column Diagnostics & Pure Dynamism Gate**: Routed all internal diagnostics (including `builder.go`, `rolling_file.go`, and `AsyncSink.BufferOverflow` downgraded to `WARNING`) through `error_handler` with cached Hostname/PID; pruned 4 scratch `cmd/*` CLIs, `src/test_utils/`, `.dockerignore`, and `GetDefaultLogPath()`; added `FLEXIBLE_LOGGER_ENV_OR_FALLBACK_LEAK` compliance gate in `08-Squad-Agent`; cleaned `.github/workflows/release.yml` to pure-Go verification; added root `ARCHITECTURE.md` & `TESTING.md`.
+- [x] **Zone-2 Drop-In Replacement & SoC Scenarios (`FEAT-008`, `sandbox-testing/02-Scenarios/go/flexible_logger_dropin_test.go`)**:
+  - [x] `TestFlexibleLoggerDropIn_FoundationSoCCallerParityAndLifecycleIsolation`: Proves direct 11-level drop-in across `safe-socket`, `distributed-config`, `microservice-toolbox`, and `universal-logger`, strict metadata/lifecycle SoC, caller stack attribution, and literal-`%` safety.
+  - [x] `TestFlexibleLoggerDropIn_LiveEndpointFailoverCapnpAlertsAndAntiRecursion`: Proves `ProfileSpec.AppConfig` local log dir, live `log_server` endpoint failover, SSoT `LoggerMsg` + `NotifierMsg` Cap'n Proto delivery, and `< 40` frame anti-recursion across 100 transfers + 100 config reads.
+- [x] **Resilience & Alerting Scenarios (`FEAT-007`, `sandbox-testing/02-Scenarios/go/logger_resilience_and_alerts_test.go`)**:
+  - [x] `TestLoggerResilience_ThrottledTelegramDropAlert`: Saturate `AsyncSink` buffer -> assert <= 1 warning alert per throttle window tagged `telegram` with accurate `DroppedCount()`.
+  - [x] `TestLoggerResilience_CanonicalSchemaRoundtrip`: Canonical SSoT Cap'n Proto roundtrip fidelity.
+  - [x] `TestLoggerResilience_BoundedDrainTimeoutShutdown`: Bounded shutdown drain timeout without hangs or leaked goroutines.
 
-## ✅ Completed
+## ✅ Previously Completed
 - [x] **RollingFileWriter Rename-Failure Safety & TextSerializer Newline Escaping (`src/sink/rolling_file.go`, `src/serializers/text_serializer.go`)**: Prevented `rotate()` from truncating active logs on `os.Rename` errors and escaped `\r`/`\n` in `TextSerializer` messages.
-- [x] **LogEngine & AsyncSink Race Fixes + Stderr Storm Suppression (`src/engine/log_engine.go`, `src/sink/async.go`)**: Eliminated concurrent data races on `Level`, `CallerSkip`, `SamplingRate`, `OnError`, and drop-alert fields; suppressed redundant `os.Stderr` floods on `ErrBufferFull` and unbound `LocalNotifier`.
-- [x] **Notifier Drop Accounting & Dead-Worker Close Guard (`src/notifier/local_notifier.go`, `remote_notifier.go`)**: Added `DroppedCount()` to both notifiers and marked `RemoteNotifier` closed if initial `worker()` connection initialization fails.
-- [x] **Profile Consolidation, Nil-Config Safety & Audit TempDir Fallback (`src/profiles/common.go`, `audit.go`, `standard.go`, `cloud_native.go`, `high_perf.go`, `no_lock.go`, `notif_logger.go`, `devel.go`)**: Extracted shared `resolveServerCap`/`attachNotifier` helpers, fixed duplicate console fallback, moved audit emergency fallback to `os.TempDir()`, and wired `SetDropNotifier` across all async network profiles.
-- [x] **Test Isolation & Hygiene (`src/profiles/profiles_test.go`, `src/helpers/paths_test.go`, `tests/integration_test.go`, `cmd/test-log-server/`)**: Isolated tests with `LOG_DIR` / `CONFIG_PATH` temp fixtures, expanded `TestAllProfiles` to all 8 profiles, and removed `AUDIT_EXTERNAL.md` and `cmd/*/standalone.yaml` symlinks.
-- [x] **Canonical SSoT Cap'n Proto Schemas**: Centralized `logger.capnp` and `notifier.capnp` in `microservice-toolbox/go/pkg/schemas/{logger,notifier}` (`schemas/platform/`), migrated `flexible-logger`, `notif-server`, and `log-server` to SSoT, and deleted duplicate local schemas.
-- [x] **Rate-Throttled Telegram Buffer-Drop Alerting**: Implemented atomic CAS 60s throttling window in `AsyncSink`, aggregate window drop calculation, and async warning dispatch with `Tags: []string{"telegram"}` via `dropNotifier.Notify()`. Wired in `NewStandardLogger` and `NewHighPerfLogger`.
-- [x] **Bounded Shutdown Drain Timeout**: Replaced unbounded drain channel in `AsyncSink.Close()` with configurable 2.0s timeout (`drainTimeout`), forced downstream sink termination on timeout, and verified unblocking of worker goroutines.
-- [x] **Resilient AuditLogger**: Implemented automatic fallback to `filepath.Join(os.TempDir(), "emergency_audit.log")` and `[LOGGER-AUDIT-ERROR]` diagnostic stderr logging if configured audit file creation fails.
-- [x] **Audit Emergency Fallback & Wire Tests**: Added `TestAuditLogger_EmergencyFileFallback`, `TestAsyncSink_Close_DrainTimeout`, `TestAsyncSink_ThrottledDropAlert_PreventsTelegramStorm`, and updated `TestCapnpSerializer`.
-- [x] **Unified Caller Stack Depth (`Log` vs. Helper Parity)**: Unified `LogEngine.Log()` and all severity helper methods (`Debug`, `Info`, `Warning`, `Error`, `Critical`, etc.) through `logInternal()` so `runtime.Caller(3 + l.getCallerSkip())` resolves identical caller `Filename` and `FunctionName` attribution regardless of entry point.
-- [x] **Observable Async Drop Counter (`AsyncSink.DroppedCount()`)**: Added lock-free `droppedCount atomic.Uint64` counter and `DroppedCount() uint64` accessor on `AsyncSink` incremented whenever buffer saturation drops an entry.
-- [x] **v0.0.1 Reliability Patch**:
-    - Fixed `mapLevel` data loss in Cap'n Proto serializer (now supports all 12 levels).
-    - Fixed memory leak in `MultiSink` with zero sinks (FEAT-004).
-    - Fixed goroutine leak in `RemoteNotifier` tests.
-- [x] **Test Suite Expansion**: Added ~20 new tests covering pooling, ref-counting, smart metadata, and concurrency stress.
-- [x] **Audit Reliability**: Implemented `MultiSink` support for the Audit profile (Console + File + Blocking Network).
-- [x] Initial BDD Spec migration.
-- [x] Fixed `GetDefaultLogPath` missing helper in `src/helpers/paths.go`.
-- [x] Aligned `src/serializers/serializer_test.go` with 8-column log-server format.
-- [x] Cleansed tracked 8.0MB binary and 10 log files from git tree.
-- [x] Standardized `json_serializer.go` to canonical Unix newline (`\n`) for container stream compliance.
-- [x] Hardened `LocalNotifier` with `sync.RWMutex` for thread-safe dynamic queue binding.
-- [x] Realigned all 6 BDD specs in `obsidian-brain` (`FEAT-001` through `FEAT-006`) to `microservice: flexible-logger` and `#domain/observability`.
-- [x] Normalized AI documentation (`AI-Init.md`, `AGENTS.md`, and `Testing-Playbook.md`).
+- [x] **Canonical SSoT Cap'n Proto Schemas**: Migrated `flexible-logger`, `notif-server`, and `log-server` to `microservice-toolbox/go/pkg/schemas/{logger,notifier}` and deleted duplicate local schemas.
+- [x] **Unified Caller Stack Depth (`Log` vs. Helper Parity)**: Unified `LogEngine.Log()` and all 11 severity helper methods through `logInternal()` for identical caller `Filename` and `FunctionName` attribution.
+- [x] **Hardened `LogEntry` Pool Ownership & `LocalNotifier` Channel Lifecycle**: Added atomic CAS underflow guards (`DoubleReleaseCount()`) and `sync.RWMutex` send/unbind synchronization.
+- [x] **Audit Reliability**: Implemented `MultiSink` + `SyncOnWrite` (`fsync`) + `os.TempDir()/emergency_audit.log` fallback for `NewAuditLogger`.

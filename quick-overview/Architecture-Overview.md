@@ -33,7 +33,7 @@ flowchart TD
     
     subgraph Core [Core Processing]
         direction TB
-        Engine -->|Filter| Decision{Level Check}:::core
+        Engine -->|Filter & rand/v2 Sample| Decision{Level Check}:::core
         Decision -- "Rejected" --> Drop((Drop/Pool)):::pool
         Decision -- "Accepted" --> Sinks[Sink Interface]:::core
         
@@ -45,31 +45,31 @@ flowchart TD
     
     subgraph SinksPipe [Sinks Pipeline]
         direction TB
-        Sinks --> Multi[MultiSink]:::sink
+        Sinks --> Multi["MultiSink (errors.Join)"]:::sink
         Multi --> Console[ConsoleSink]:::sink
-        Multi --> File["WriterSink (File)"]:::sink
-        Multi --> Async[AsyncSink]:::sink
+        Multi --> File["WriterSink (RollingFileWriter)"]:::sink
+        Multi --> Async["AsyncSink (Lock-Free Atomic Gate)"]:::sink
     end
     style SinksPipe fill:#f1f8e9,stroke:#aed581,stroke-width:2px,color:#33691e
     
     subgraph AsyncNet [Async Network]
         direction TB
         Async -- Channel --> Worker([Worker Goroutine]):::net
-        Async -. "Throttled Drop Alert (Telegram)" .-> Notifier
+        Async -. "Throttled Drop Alert (WARNING + Telegram)" .-> Notifier
         Worker --> NetSink["WriterSink (Network)"]:::net
-        NetSink --> Serializer["Cap'n Proto Serializer (SSoT)"]:::net
-        Serializer --> ManagedConn[ManagedConnection]:::net
-        ManagedConn --> Socket["SafeSocket / TCP"]:::net
+        NetSink --> Serializer["Cap'n Proto Serializer (SSoT + msg.Release)"]:::net
+        Serializer --> LiveCap["liveCapWriter -> ManagedConnection (AppConfig mTLS)"]:::net
+        LiveCap --> Socket["SafeSocket / auto-hello"]:::net
     end
     style AsyncNet fill:#fffde7,stroke:#fff176,stroke-width:2px,color:#f57f17
     
     subgraph Notif [Notifications]
         direction TB
-        Engine -. "Warning/Error" .-> Notifier[Notifier Interface]:::alert
-        Notifier -- "Remote" --> Remote[RemoteNotifier]:::alert
+        Engine -. "Warning/Error/Critical" .-> Notifier[Notifier Interface]:::alert
+        Notifier -- "Remote" --> Remote["RemoteNotifier (Lock-Free)"]:::alert
         Notifier -- "Local" --> Local[LocalNotifier]:::alert
         Remote -- Channel --> NotifWorker([Notifier Worker]):::alert
-        NotifWorker --> NotifConn["ManagedConnection (Hello)"]:::alert
+        NotifWorker --> NotifConn["liveCapWriter (auto-hello + mTLS)"]:::alert
         Local -- "Go Channel" --> App
     end
     style Notif fill:#ffebee,stroke:#ffcdd2,stroke-width:2px,color:#b71c1c
@@ -79,32 +79,26 @@ flowchart TD
 
 ### 1. LogEngine (Core)
 The central entry point for all logging calls:
-*   **Printf-style API**: Methods accept `(format string, args ...any)`, formatting the message internally via Go's standard formatting library.
-*   **Pooling**: Leverages a robust `sync.Pool` to reuse `LogEntry` structures, avoiding unnecessary allocations on hot paths.
-*   **Filtering**: Checks active log levels (e.g., Debug, Info, etc.) before proceeding with deeper formatting or caller discovery.
-*   **Sampling**: Employs probabilistic dropping strategies on high-throughput non-critical paths to protect CPU/memory resources without losing important state.
-*   **Metadata Enrichment**: Automatically tags logs with standard context including `ProcessID`, `ProcessName`, and `Hostname`.
-*   **Smart Caller Discovery**: Uses `runtime.Caller` selectively based on log level or profile settings to locate code source file/line numbers efficiently.
-*   **Routing**: Handles internal dispatching of entries to the correct `Sink` pipeline and optional `Notifier` channels.
+*   **Printf-style API with Zero-Alloc Fast Path**: Methods accept `(format string, args ...any)`, skipping `fmt.Sprintf` completely for 0-arg calls (preserving literal `%` safely) and single-string `"%s"` calls (emitted by `universal-logger`).
+*   **Pooling**: Leverages `sync.Pool` with atomic CAS `Retain`/`Release` underflow protection (`DoubleReleaseCount()`) to recycle `LogEntry` structures.
+*   **Filtering & Lock-Free Sampling**: Checks atomic log levels before formatting or pool acquisition and applies lock-free `math/rand/v2` probabilistic sampling on levels below `WARNING`.
+*   **Metadata Enrichment**: Embeds startup-cached `ProcessID`, `ProcessName`, and `Hostname` at zero runtime cost, while capturing caller details via `runtime.Caller` based on profile (`CollectCallerInfo`) or severity (`level >= ERROR`). Arbitrary key-value metadata maps (`[meta: k=v]`) are intentionally owned by `universal-logger`, keeping `flexible-logger` focused and adapter-free.
 
 ### 2. Sinks Pipeline
-All logs flow from the `LogEngine` through standard sink pipelines:
-*   **`WriterSink`**: Wraps standard writers (like Console or Files). Serializes logs (e.g., into Cap'n Proto bytes) and executes the write.
-*   **`AsyncSink`**: Decouples caller goroutines from blocking I/O using bounded Go channels.
-    *   **Drop Policy**: Drops newest incoming logs on buffer saturation (`DropNewest`), immediately releasing the read lock and recycling memory via `entry.Release()` before emitting alerts.
-    *   **Drop Accounting**: Increments an atomic drop counter accessible via `DroppedCount() uint64`.
-    *   **Throttled Telegram Alerting**: Under sustained pressure, emits an aggregated warning alert tagged `telegram` (default 60s window) through the configured `dropNotifier` to alert operators without flooding channels or deadlocking concurrent setters.
-    *   **Bounded Drain Timeout & Fast Abort**: On `Close()`, drains buffered items within a default 2.0s timeout. On timeout, sets an abort flag so the worker fast-releases remaining buffered entries without writing to a closed sink, closes downstream sinks, and distinguishes confirmed abort (`ErrDrainTimeoutAborted`) from an uninterruptible stalled worker (`ErrWorkerShutdownStalled`).
-*   **`MultiSink`**: Supports fan-out operations, distributing log payloads synchronously/asynchronously across multiple underlying sinks (e.g., local console logging combined with remote network logging).
+All logs flow from `LogEngine` through standard sink pipelines:
+*   **`WriterSink`**: Wraps standard `io.Writer` destinations (Console, `RollingFileWriter`, or `liveCapWriter`). Serializes entries via single-allocation `TextSerializer` (`1 alloc/op`), `JSONSerializer`, or SSoT `CapnpSerializer` (`msg.Release()`).
+*   **`AsyncSink`**: Decouples caller goroutines from blocking I/O using a **100% lock-free** atomic `writeState` enqueue/shutdown gate and bounded Go channel.
+    *   **Drop Policy**: Drops newest incoming logs on buffer saturation (`DropNewest`), immediately recycling memory via `entry.Release()` and incrementing `DroppedCount() uint64`.
+    *   **Throttled Alerting**: Emits a canonical `WARNING` line via `error_handler.ReportInternalWarning` (never `ERROR`) and an aggregated `#telegram` alert (default 60s window) through `dropNotifier`.
+    *   **Bounded Drain Timeout & Fast Abort**: On `Close()`, drains in-flight writers via `writeState`, closes the channel safely, and enforces a configurable drain timeout (default 2.0s), distinguishing clean drain (`nil`), confirmed abort (`ErrDrainTimeoutAborted`), and uninterruptible stalled downstream sinks (`ErrWorkerShutdownStalled`).
+*   **`MultiSink`**: Fans out entries across multiple child sinks with atomic reference counting and structured `errors.Join`.
 
-### 3. Connection Management & Canonical Schemas SSoT
-In alignment with modern microservice standards, the logger delegates underlying TCP socket and wire schema management:
-*   **Centralized Integration**: Leverages the `conn_manager.NetworkManager` from `microservice-toolbox`.
-*   **ManagedConnection**: Automatically handles standard backoff profiles, retry jittering, connection state bookkeeping, and standard handshakes.
-*   **Canonical Wire Schemas (SSoT)**: Consumes wire protocol definitions (`logger.capnp`, `notifier.capnp`) directly from `microservice-toolbox/go/pkg/schemas/{logger,notifier}`, maintaining absolute parity across Go and Rust services without local schema drift.
+### 3. Foundation Integration (`AppConfig`, `conn_manager`, Schemas SSoT)
+*   **Transport-Scoped `AppConfig` & mTLS**: `profiles.BuildLogger` resolves `log_server` and `notif_server` via `AppConfig.GetListenAddr`, propagates `local.<svc>.tls` and `common.tls_mode` into `conn_manager.NewNetworkManager`, and wraps `ManagedConnection` in `liveCapWriter` so endpoints migrate dynamically on `LiveConfig` changes while preserving `auto-hello:<service>`.
+*   **Base-Dir Delegation**: `src/helpers/paths.go` delegates base directory lookup to `microservice-toolbox/go/pkg/utils.GetBaseDir()` with config-first `ResolveLogPath` precedence (`FilePath` -> `LogDir` -> `AppConfig local.<svc>.log_dir` / `local.log_dir` -> `LOG_DIR` -> `GetBaseDir()/logs`).
+*   **Canonical Wire Schemas (SSoT)**: Consumes `logger.capnp` and `notifier.capnp` directly from `microservice-toolbox/go/pkg/schemas/{logger,notifier}`.
 
 ### 4. Notifiers Subsystem
-A specialized pathway for high-importance telemetry (such as Warnings or Critical Errors):
-*   **Decoupled Path**: Avoids the standard sink queues to guarantee low latency.
-*   **`RemoteNotifier`**: Employs a dedicated TCP profile (`auto-hello`) for sending alerts to `notif-server`, serializing payloads using canonical Cap'n Proto schemas, with throttled overflow alerts and bounded drain/abort shutdown.
-*   **`LocalNotifier`**: Pipes alerts to caller-owned Go channels in-process using non-blocking sends synchronized under `sync.RWMutex`, preventing `send on closed channel` panics when callers unbind and close their queue.
+A dedicated pathway for high-importance telemetry (`WARNING`, `ERROR`, `CRITICAL`):
+*   **`RemoteNotifier`**: Lock-free atomic send/shutdown gate streaming canonical Cap'n Proto `NotifierMsg` frames (with `msg.Release()` arena recycling) over `auto-hello:<service>` to `notif-server` with throttled drop warnings and bounded drain/abort shutdown.
+*   **`LocalNotifier`**: Pipes alerts to caller-owned Go channels in-process using non-blocking sends synchronized under `sync.RWMutex`, preventing `send on closed channel` panics on unbind/close.

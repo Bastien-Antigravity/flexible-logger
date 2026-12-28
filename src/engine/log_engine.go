@@ -21,7 +21,7 @@ package engine
 
 import (
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"path/filepath"
 	"sync"
 	"sync/atomic"

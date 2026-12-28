@@ -15,7 +15,8 @@ package tests
 import (
 	"io"
 	"net"
-	"strings"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -25,34 +26,29 @@ import (
 	"github.com/Bastien-Antigravity/flexible-logger/src/profiles"
 )
 
-// probeLoopback verifies if loopback socket listening and dialing are permitted
-// in the test execution environment without polluting any test listener's backlog.
-func probeLoopback(t *testing.T) {
-	t.Helper()
+// Helper to start a local mock server for handshakes
+func startMockServer(tb testing.TB) (string, string, func()) {
+	tb.Helper()
 	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Skipf("Loopback socket listen not permitted in sandbox: %v", err)
+		tb.Skipf("Loopback socket listen not permitted in sandbox: %v", err)
 	}
-	defer probeLn.Close()
-
 	probeConn, probeErr := net.DialTimeout("tcp", probeLn.Addr().String(), 100*time.Millisecond)
+	_ = probeLn.Close()
 	if probeErr != nil {
-		t.Skipf("Loopback socket dial not permitted in sandbox environment: %v", probeErr)
+		tb.Skipf("Loopback socket dial not permitted in sandbox environment: %v", probeErr)
 	}
-	probeConn.Close()
-}
-
-// Helper to start a local mock server for handshakes
-func startMockServer(t *testing.T) (string, string, func()) {
-	probeLoopback(t)
+	_ = probeConn.Close()
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Skipf("Loopback socket listen not permitted in sandbox: %v", err)
+		tb.Skipf("Loopback socket listen not permitted in sandbox: %v", err)
 	}
-	addr := ln.Addr().String()
-	parts := strings.Split(addr, ":")
-	ip, port := parts[0], parts[1]
+	ip, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		_ = ln.Close()
+		tb.Fatalf("SplitHostPort failed: %v", err)
+	}
 
 	stop := make(chan struct{})
 	go func() {
@@ -187,4 +183,64 @@ func TestPremium_FleetHandshake(t *testing.T) {
 	defer logger.Close()
 
 	logger.Info("Ecosystem handshake successful")
+}
+
+// -----------------------------------------------------------------------------
+
+func setupIsolatedConfig(tb testing.TB) {
+	tb.Helper()
+	tmpDir := tb.TempDir()
+	tb.Setenv("LOG_DIR", filepath.Join(tmpDir, "logs"))
+	cfgPath := filepath.Join(tmpDir, "standalone.yaml")
+	if err := os.WriteFile(cfgPath, []byte("common:\n  name: integration-log-client\n"), 0o644); err != nil {
+		tb.Fatalf("Failed to write temp config: %v", err)
+	}
+	tb.Setenv("CONFIG_PATH", cfgPath)
+}
+
+func TestLogServerConnection(t *testing.T) {
+	setupIsolatedConfig(t)
+	logIP, logPort, stopLog := startMockServer(t)
+	defer stopLog()
+
+	distConf := distributed_config.New("standalone")
+	distConf.SetCapability("log_server", map[string]interface{}{
+		"ip":   logIP,
+		"port": logPort,
+	})
+	distConf.SetCapability("notif_server", map[string]interface{}{
+		"ip":   logIP,
+		"port": logPort,
+	})
+
+	logger := profiles.NewAsyncLogger("TestLogServer", distConf, false)
+	for i := 0; i < 5; i++ {
+		logger.Info("Test message #%d from integration_test.go", i)
+	}
+	logger.Close()
+}
+
+func BenchmarkLogServerThroughput(b *testing.B) {
+	setupIsolatedConfig(b)
+	logIP, logPort, stopLog := startMockServer(b)
+	defer stopLog()
+
+	distConf := distributed_config.New("standalone")
+	distConf.SetCapability("log_server", map[string]interface{}{
+		"ip":   logIP,
+		"port": logPort,
+	})
+	distConf.SetCapability("notif_server", map[string]interface{}{
+		"ip":   logIP,
+		"port": logPort,
+	})
+
+	logger := profiles.NewHighPerfLogger("BenchmarkClient", distConf, false)
+	defer logger.Close()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		logger.Info("Benchmark message")
+	}
 }

@@ -81,3 +81,31 @@ func TestReportTransientReconnectWarning_ThrottlesBurstsAndEmitsWarningLevel(t *
 		t.Fatalf("expected second line to report 'suppressed 49 repeats', got: %s", lines[1])
 	}
 }
+
+func TestReportInternalWarningAndCritical_CanonicalLevelsAndMetadata(t *testing.T) {
+	old := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("failed to create stderr pipe: %v", err)
+	}
+	os.Stderr = w
+
+	ReportInternalWarning("DiagSvc", "BufferOverflow", "buffer saturated: 4 dropped")
+	ReportInternalCritical("DiagSvc", "AuditFile.EmergencyFallback", fmt.Errorf("disk read-only"), "/tmp/emergency_audit.log")
+
+	_ = w.Close()
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	os.Stderr = old
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 canonical diagnostic lines, got %d:\n%s", len(lines), buf.String())
+	}
+	if !strings.Contains(lines[0], "WARNING") || !strings.Contains(lines[0], "INTERNAL WARNING [BufferOverflow]") || !strings.Contains(lines[0], "pid=") {
+		t.Fatalf("expected canonical WARNING line with pid metadata, got: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], "CRITICAL") || !strings.Contains(lines[1], "INTERNAL CRITICAL [AuditFile.EmergencyFallback]") || !strings.Contains(lines[1], "pid=") {
+		t.Fatalf("expected canonical CRITICAL line with pid metadata, got: %s", lines[1])
+	}
+}

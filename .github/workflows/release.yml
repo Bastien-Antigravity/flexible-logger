@@ -1,5 +1,5 @@
-# [FLEET-ARCHITECT] Fleet Polyglot Release
-# Sync-ID: 2026-05-11-GLOBAL-001
+# [FLEET-ARCHITECT] Fleet Go Library Release
+# Sync-ID: 2026-12-28-GLOBAL-004
 name: Fleet Release
 
 on:
@@ -10,8 +10,8 @@ env:
   GOPRIVATE: 'github.com/Bastien-Antigravity/*'
 
 jobs:
-  build_artifacts:
-    name: Build Artifacts on ${{ matrix.os }}
+  verify_release:
+    name: Verify Pure-Go Library on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify Tag & Version Parity
+      - name: Verify Tag & VERSION.txt Parity
         shell: bash
         run: |
           if [ ! -f VERSION.txt ]; then
@@ -46,54 +46,57 @@ jobs:
         with:
           go-version: '1.25.8'
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Build Shared Libraries
+      - name: Configure Private Go Module Auth
         shell: bash
+        env:
+          AUTH_TOKEN: ${{ secrets.FLEET_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          if grep -q "^build-all:" Makefile; then
-            make build-all
-          elif grep -q "^build:" Makefile; then
-            make build
+          if [ -n "$AUTH_TOKEN" ]; then
+            git config --global url."https://x-access-token:${AUTH_TOKEN}@github.com/Bastien-Antigravity/".insteadOf "https://github.com/Bastien-Antigravity/"
           fi
+          GOWORK=off go mod download
+          GOWORK=off go mod verify
 
-      - name: Package Python SDK
+      - name: Verify Formatting, Vet, Race Tests & Benchmarks
         shell: bash
         run: |
-          # Find all directories containing requirements.txt (excluding hidden ones)
-          PYTHON_DIRS=$(find . -maxdepth 3 -name "requirements.txt" -not -path "*/.*" -exec dirname {} \;)
-          for dir in $PYTHON_DIRS; do
-            if [ -f "$dir/setup.py" ] || [ -f "$dir/pyproject.toml" ]; then
-              echo "--- Packaging Python SDK in $dir ---"
-              cd "$dir"
-              python -m pip install --upgrade pip build setuptools wheel
-              python -m build
-              cd - > /dev/null
-            fi
-          done
+          UNFORMATTED=$(gofmt -l .)
+          if [ -n "$UNFORMATTED" ]; then
+            echo "ERROR: Unformatted Go files detected:" >&2
+            echo "$UNFORMATTED" >&2
+            exit 1
+          fi
+          GOWORK=off go vet ./...
+          if [ "${{ matrix.os }}" != "windows-latest" ]; then
+            GOWORK=off go test -v -race -count=1 ./...
+          else
+            GOWORK=off go test -v -count=1 ./...
+          fi
+          GOWORK=off go test -run=^$ -bench=. -benchmem -benchtime=10ms ./src/engine ./src/serializers
 
-      - name: Run Unit & Integration Tests (Race Detector)
+      - name: Generate Release Metadata Manifest
+        if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
-          GOWORK=off go test -v -race ./...
+          mkdir -p dist
+          cp VERSION.txt dist/VERSION.txt
+          {
+            echo "module=github.com/Bastien-Antigravity/flexible-logger"
+            echo "version=${VERSION}"
+            echo "commit=${GITHUB_SHA}"
+          } > dist/release-manifest.txt
+          sha256sum dist/VERSION.txt dist/release-manifest.txt > dist/SHA256SUMS.txt
 
-      - name: Upload artifacts
+      - name: Upload Release Manifest
+        if: matrix.os == 'ubuntu-latest'
         uses: actions/upload-artifact@v4
         with:
-          name: artifacts-${{ matrix.os }}
-          path: |
-            **/dist/*.whl
-            **/dist/*.tar.gz
-            **/lib*/*.so
-            **/lib*/*.dll
-            **/lib*/*.dylib
+          name: release-manifest
+          path: dist/*
 
   release:
     name: Create GitHub Release
-    needs: build_artifacts
+    needs: verify_release
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -101,16 +104,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download all artifacts
+      - name: Download release manifest
         uses: actions/download-artifact@v4
         with:
+          name: release-manifest
           path: dist
-          merge-multiple: true
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: |
-            dist/**/*
+            dist/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

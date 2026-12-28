@@ -1,12 +1,18 @@
 package profiles
 
 // =============================================================================
-// ESSENTIAL PROCESS: Declarative logger pipeline builder composing console, rolling file, and SafeSocket network sinks from a single ProfileSpec configuration.
+// ESSENTIAL PROCESS:
+// Declarative logger pipeline builder composing console, rolling file, and
+// AppConfig-bound SafeSocket network sinks from a single ProfileSpec configuration.
+// All internal builder diagnostics route through canonical 8-column error_handler
+// levels (WARNING, ERROR, CRITICAL).
 //
 // DATA FLOW:
-//   1. Evaluates ConsoleSpec, FileSpec, and NetworkSpec to construct concrete sinks.
-//   2. Wraps async-configured destinations in AsyncSink buffers and tracks them for drop alerting.
-//   3. Composes active sinks into LogEngine and wires LocalNotifier or RemoteNotifier.
+//   1. Normalizes AppConfig and resolves config-first file/rotation/drain knobs.
+//   2. Evaluates ConsoleSpec, FileSpec, and NetworkSpec to construct concrete sinks.
+//   3. Wraps async-configured destinations in lock-free AsyncSink buffers and
+//      tracks them for throttled drop alerting and bounded shutdown drain.
+//   4. Composes active sinks into LogEngine and wires LocalNotifier or RemoteNotifier.
 //
 // KEY PARAMETERS:
 //   - ProfileSpec: Declarative specification of destinations, serializers, buffering, and durability.
@@ -17,8 +23,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"time"
 
 	"github.com/Bastien-Antigravity/flexible-logger/src/engine"
+	"github.com/Bastien-Antigravity/flexible-logger/src/error_handler"
 	"github.com/Bastien-Antigravity/flexible-logger/src/factory"
 	"github.com/Bastien-Antigravity/flexible-logger/src/helpers"
 	"github.com/Bastien-Antigravity/flexible-logger/src/interfaces"
@@ -27,7 +36,13 @@ import (
 	"github.com/Bastien-Antigravity/flexible-logger/src/sink"
 
 	distributed_config "github.com/Bastien-Antigravity/distributed-config"
+	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/conn_manager"
+)
+
+const (
+	defaultFileMaxBytes   int64 = 10 * 1024 * 1024
+	defaultFileMaxBackups       = 5
 )
 
 // -----------------------------------------------------------------------------
@@ -59,6 +74,10 @@ type ConsoleSpec struct {
 // FileSpec configures local rolling file persistence for a logger profile.
 type FileSpec struct {
 	Enabled           bool
+	FilePath          string
+	LogDir            string
+	MaxBytes          int64
+	MaxBackups        int
 	AsyncBuffer       int
 	JSON              bool
 	SyncOnWrite       bool
@@ -83,10 +102,13 @@ type NetworkSpec struct {
 type ProfileSpec struct {
 	Name                string
 	ProfileLabel        string
+	AppConfig           *toolbox_config.AppConfig
 	Config              *distributed_config.Config
 	Level               models.Level
 	CollectCallerInfo   bool
 	SamplingRate        float64
+	AsyncDrainTimeout   time.Duration
+	DropAlertInterval   time.Duration
 	Console             ConsoleSpec
 	File                FileSpec
 	Network             NetworkSpec
@@ -106,34 +128,76 @@ func selectTextOrJSONSerializer(useJSON bool) interfaces.Serializer {
 
 // -----------------------------------------------------------------------------
 
-func wrapOptionalAsync(target interfaces.Sink, bufferSize int) (interfaces.Sink, *sink.AsyncSink) {
+func resolveLocalInt64(ac *toolbox_config.AppConfig, serviceKey, suffix string, explicit, fallback int64) int64 {
+	if explicit > 0 {
+		return explicit
+	}
+	if raw := resolveLocalServiceString(ac, serviceKey, suffix); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v > 0 {
+			return v
+		}
+	}
+	return fallback
+}
+
+func resolveLocalDuration(ac *toolbox_config.AppConfig, serviceKey, suffix string, unit time.Duration, explicit time.Duration) time.Duration {
+	if explicit > 0 {
+		return explicit
+	}
+	if raw := resolveLocalServiceString(ac, serviceKey, suffix); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v > 0 {
+			return time.Duration(v) * unit
+		}
+	}
+	return 0
+}
+
+// -----------------------------------------------------------------------------
+
+func wrapOptionalAsync(target interfaces.Sink, bufferSize int, drainTimeout, dropAlertInterval time.Duration) (interfaces.Sink, *sink.AsyncSink) {
 	if bufferSize <= 0 {
 		return target, nil
 	}
 	as := sink.NewAsyncSink(target, bufferSize)
+	if drainTimeout > 0 {
+		as.SetDrainTimeout(drainTimeout)
+	}
+	if dropAlertInterval > 0 {
+		as.SetDropAlertInterval(dropAlertInterval)
+	}
 	return as, as
 }
 
 // -----------------------------------------------------------------------------
 
-func buildConsoleSink(spec ConsoleSpec) (interfaces.Sink, *sink.AsyncSink) {
+func buildConsoleSink(spec ConsoleSpec, drainTimeout, dropAlertInterval time.Duration) (interfaces.Sink, *sink.AsyncSink) {
 	var base interfaces.Sink
 	if spec.JSON {
 		base = sink.NewWriterSink(os.Stderr, serializers.NewJSONSerializer())
 	} else {
 		base = sink.NewConsoleSink()
 	}
-	return wrapOptionalAsync(base, spec.AsyncBuffer)
+	return wrapOptionalAsync(base, spec.AsyncBuffer, drainTimeout, dropAlertInterval)
 }
 
 // -----------------------------------------------------------------------------
 
-func openAuditEmergencyFile(label, primaryPath string, primaryErr error, syncOnWrite bool) *sink.RollingFileWriter {
+func openAuditEmergencyFile(label, primaryPath string, primaryErr error, maxBytes int64, syncOnWrite bool) *sink.RollingFileWriter {
 	emergencyPath := filepath.Join(os.TempDir(), "emergency_audit.log")
-	fmt.Fprintf(os.Stderr, "[LOGGER-AUDIT-ERROR] %s: Failed to open primary audit log %s: %v, attempting emergency audit fallback at %s\n", label, primaryPath, primaryErr, emergencyPath)
-	ef, eErr := sink.NewRollingFileWriter(emergencyPath, 10*1024*1024, 2)
+	error_handler.ReportInternalError(
+		label,
+		"AuditFile.Open",
+		fmt.Errorf("failed to open primary audit log %s (%w); attempting emergency fallback %s", primaryPath, primaryErr, emergencyPath),
+		primaryPath,
+	)
+	ef, eErr := sink.NewRollingFileWriter(emergencyPath, maxBytes, 2)
 	if eErr != nil {
-		fmt.Fprintf(os.Stderr, "[LOGGER-AUDIT-ERROR] %s: CRITICAL: Emergency audit log %s also failed: %v, falling back to console sink\n", label, emergencyPath, eErr)
+		error_handler.ReportInternalCritical(
+			label,
+			"AuditFile.EmergencyFallback",
+			fmt.Errorf("emergency audit log %s also failed (%w); falling back to console sink", emergencyPath, eErr),
+			emergencyPath,
+		)
 		return nil
 	}
 	if syncOnWrite {
@@ -144,14 +208,24 @@ func openAuditEmergencyFile(label, primaryPath string, primaryErr error, syncOnW
 
 // -----------------------------------------------------------------------------
 
-func buildFileSink(name, label string, spec FileSpec) (interfaces.Sink, *sink.AsyncSink) {
-	logPath := helpers.GetLogPath(name)
-	rfw, err := sink.NewRollingFileWriter(logPath, 10*1024*1024, 5)
+func buildFileSink(name, label string, ac *toolbox_config.AppConfig, spec FileSpec, drainTimeout, dropAlertInterval time.Duration) (interfaces.Sink, *sink.AsyncSink) {
+	maxBytes := resolveLocalInt64(ac, name, "log_max_bytes", spec.MaxBytes, defaultFileMaxBytes)
+	maxBackups := int(resolveLocalInt64(ac, name, "log_max_backups", int64(spec.MaxBackups), defaultFileMaxBackups))
+
+	logPath, err := helpers.ResolveLogPath(name, spec.FilePath, spec.LogDir, ac)
+	var rfw *sink.RollingFileWriter
+	if err == nil {
+		rfw, err = sink.NewRollingFileWriter(logPath, maxBytes, maxBackups)
+	}
 	if err != nil {
 		if spec.EmergencyFallback {
-			rfw = openAuditEmergencyFile(label, logPath, err, spec.SyncOnWrite)
+			rfw = openAuditEmergencyFile(label, logPath, err, maxBytes, spec.SyncOnWrite)
 		} else if spec.WarnOnOpenError {
-			fmt.Fprintf(os.Stderr, "%s: Failed to open log file %s: %v, continuing without file sink\n", label, logPath, err)
+			error_handler.ReportInternalWarning(
+				label,
+				"FileSink.Open",
+				fmt.Sprintf("failed to open log file %s (%v); continuing without file sink", logPath, err),
+			)
 		}
 		if rfw == nil {
 			return nil, nil
@@ -161,46 +235,49 @@ func buildFileSink(name, label string, spec FileSpec) (interfaces.Sink, *sink.As
 	}
 
 	ws := sink.NewWriterSink(rfw, selectTextOrJSONSerializer(spec.JSON))
-	return wrapOptionalAsync(ws, spec.AsyncBuffer)
+	return wrapOptionalAsync(ws, spec.AsyncBuffer, drainTimeout, dropAlertInterval)
 }
 
 // -----------------------------------------------------------------------------
 
-func newStrategyManager(name string, strategy NetworkStrategy) *conn_manager.NetworkManager {
-	var nm *conn_manager.NetworkManager
+func newStrategyManager(ac *toolbox_config.AppConfig, strategy NetworkStrategy) *conn_manager.NetworkManager {
+	nm := conn_manager.NewNetworkManager(ac, nil)
 	switch strategy {
 	case NetworkStrategyCritical:
-		nm = conn_manager.NewCriticalStrategy(nil)
+		return nm.WithPolicy(-1, 200, 10000, 5000, 2.0, 0.2)
 	case NetworkStrategyCloud:
-		nm = conn_manager.NewNetworkManagerWithPolicy(-1, 200, 5000, 2000, 2.0, 0.2)
+		return nm.WithPolicy(-1, 200, 5000, 2000, 2.0, 0.2)
 	default:
-		nm = conn_manager.NewPerformanceStrategy(nil)
+		return nm.WithPolicy(-1, 100, 2000, 1000, 1.2, 0.1)
 	}
-	attachNetworkReconnectErrorHandler(name, nm)
-	return nm
 }
 
 // -----------------------------------------------------------------------------
 
-func buildNetworkSink(name, label string, cfg *distributed_config.Config, spec NetworkSpec) (interfaces.Sink, *sink.AsyncSink) {
-	lsCap, ok := resolveServerCap(cfg, "log_server")
-	if !ok {
+func buildNetworkSink(name, label string, ac *toolbox_config.AppConfig, spec NetworkSpec, drainTimeout, dropAlertInterval time.Duration) (interfaces.Sink, *sink.AsyncSink) {
+	if _, _, ok := resolveCapabilityHostPort(ac, "log_server"); !ok {
 		if spec.WarnOnMissingCap {
-			fmt.Fprintf(os.Stderr, "%s: Missing or invalid 'log_server' capability in config for service %q - running local-only\n", label, name)
+			error_handler.ReportInternalWarning(
+				label,
+				"NetworkSink.Capability",
+				fmt.Sprintf("missing or invalid 'log_server' capability in config for service %q; running local-only", name),
+			)
 		}
 		return nil, nil
 	}
 
-	nm := newStrategyManager(name, spec.Strategy)
+	transportID := resolveTransportIdentity(name, ac.Config)
+	scopedAC := scopedAppConfigForTransport(ac, transportID)
+	nm := newStrategyManager(scopedAC, spec.Strategy)
+
 	mode := conn_manager.ModeNonBlocking
 	if spec.BlockingConnect {
 		mode = conn_manager.ModeIndefinite
 	}
 
-	transportID := resolveTransportIdentity(name, cfg)
-	conn := nm.Connect(&lsCap.IP, &lsCap.Port, publicIPPtr(cfg), "auto-hello:"+transportID, mode)
+	conn := dialLiveCapability(name, scopedAC, "log_server", transportID, nm, mode)
 	if conn == nil {
-		fmt.Fprintf(os.Stderr, "%s: Failed to initialize log_server connection for service %q\n", label, name)
+		error_handler.ReportInternalError(label, "NetworkSink.Connect", fmt.Errorf("failed to initialize log_server connection for service %q", name), "")
 		return nil, nil
 	}
 
@@ -209,13 +286,19 @@ func buildNetworkSink(name, label string, cfg *distributed_config.Config, spec N
 		return ws, nil
 	}
 	asyncNet := sink.NewAsyncSink(ws, spec.AsyncBuffer)
+	if drainTimeout > 0 {
+		asyncNet.SetDrainTimeout(drainTimeout)
+	}
+	if dropAlertInterval > 0 {
+		asyncNet.SetDropAlertInterval(dropAlertInterval)
+	}
 	attachAsyncNetworkErrorHandler(name, asyncNet)
 	return asyncNet, asyncNet
 }
 
 // -----------------------------------------------------------------------------
 
-func assembleSinks(spec ProfileSpec, label string) ([]interfaces.Sink, []*sink.AsyncSink) {
+func assembleSinks(spec ProfileSpec, ac *toolbox_config.AppConfig, label string, drainTimeout, dropAlertInterval time.Duration) ([]interfaces.Sink, []*sink.AsyncSink) {
 	var sinks []interfaces.Sink
 	var asyncSinks []*sink.AsyncSink
 
@@ -229,17 +312,17 @@ func assembleSinks(spec ProfileSpec, label string) ([]interfaces.Sink, []*sink.A
 	}
 
 	if spec.Console.Enabled && !spec.Console.FallbackOnly {
-		appendSink(buildConsoleSink(spec.Console))
+		appendSink(buildConsoleSink(spec.Console, drainTimeout, dropAlertInterval))
 	}
 	if spec.File.Enabled {
-		appendSink(buildFileSink(spec.Name, label, spec.File))
+		appendSink(buildFileSink(spec.Name, label, ac, spec.File, drainTimeout, dropAlertInterval))
 	}
 	if spec.Network.Enabled {
-		appendSink(buildNetworkSink(spec.Name, label, spec.Config, spec.Network))
+		appendSink(buildNetworkSink(spec.Name, label, ac, spec.Network, drainTimeout, dropAlertInterval))
 	}
 	if len(sinks) == 0 && (spec.Console.FallbackOnly || spec.Console.Enabled) {
-		fmt.Fprintf(os.Stderr, "%s: primary destinations unavailable, falling back to console sink\n", label)
-		appendSink(buildConsoleSink(ConsoleSpec{Enabled: true, AsyncBuffer: spec.Console.AsyncBuffer, JSON: spec.Console.JSON}))
+		error_handler.ReportInternalWarning(label, "BuildLogger.Fallback", "primary destinations unavailable; falling back to console sink")
+		appendSink(buildConsoleSink(ConsoleSpec{Enabled: true, AsyncBuffer: spec.Console.AsyncBuffer, JSON: spec.Console.JSON}, drainTimeout, dropAlertInterval))
 	}
 	return sinks, asyncSinks
 }
@@ -261,7 +344,11 @@ func BuildLogger(spec ProfileSpec) interfaces.Logger {
 		sampling = 1.0
 	}
 
-	sinks, asyncSinks := assembleSinks(spec, label)
+	ac := resolveAppConfig(spec.AppConfig, spec.Config)
+	drainTimeout := resolveLocalDuration(ac, spec.Name, "log_drain_timeout_ms", time.Millisecond, spec.AsyncDrainTimeout)
+	dropAlertInterval := resolveLocalDuration(ac, spec.Name, "log_drop_alert_sec", time.Second, spec.DropAlertInterval)
+
+	sinks, asyncSinks := assembleSinks(spec, ac, label, drainTimeout, dropAlertInterval)
 
 	var rootSink interfaces.Sink
 	if len(sinks) == 1 {
@@ -273,14 +360,18 @@ func BuildLogger(spec ProfileSpec) interfaces.Logger {
 	logger := factory.CreateLogEngine(spec.Name, level, rootSink, spec.CollectCallerInfo, sampling).(*engine.LogEngine)
 
 	if !spec.UseLocalNotif && spec.WarnMissingNotifCap {
-		if _, ok := resolveServerCap(spec.Config, "notif_server"); !ok {
-			fmt.Fprintf(os.Stderr, "%s: WARNING: Missing or invalid 'notif_server' capability in config for service %q - remote security alerts DISABLED\n", label, spec.Name)
+		if _, _, ok := resolveCapabilityHostPort(ac, "notif_server"); !ok {
+			error_handler.ReportInternalWarning(
+				label,
+				"Notifier.Capability",
+				fmt.Sprintf("missing or invalid 'notif_server' capability in config for service %q; remote security alerts disabled", spec.Name),
+			)
 		}
 	}
 
-	var notifCfg *distributed_config.Config
+	var notifAC *toolbox_config.AppConfig
 	if spec.EnableRemoteNotif {
-		notifCfg = spec.Config
+		notifAC = ac
 	}
-	return attachNotifier(spec.Name, notifCfg, spec.UseLocalNotif, logger, asyncSinks...)
+	return attachNotifier(spec.Name, notifAC, spec.UseLocalNotif, drainTimeout, dropAlertInterval, logger, asyncSinks...)
 }

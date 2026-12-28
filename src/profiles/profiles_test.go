@@ -13,11 +13,19 @@ package profiles
 // =============================================================================
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +34,12 @@ import (
 	"github.com/Bastien-Antigravity/flexible-logger/src/engine"
 	"github.com/Bastien-Antigravity/flexible-logger/src/interfaces"
 	"github.com/Bastien-Antigravity/flexible-logger/src/models"
+	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
+	toolbox_connectivity "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/connectivity"
+	capnp_logger "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/schemas/logger"
+	safesocket "github.com/Bastien-Antigravity/safe-socket"
+
+	capnp "capnproto.org/go/capnp/v3"
 )
 
 // probeLoopback verifies if loopback socket listening and dialing are permitted
@@ -413,5 +427,324 @@ func TestResolveTransportIdentity_UsesConcreteCommonName(t *testing.T) {
 
 	if got := resolveTransportIdentity("squad_agent", nil); got != "squad_agent" {
 		t.Fatalf("expected nil config to preserve logger name, got %q", got)
+	}
+}
+
+func TestBuildLogger_AppConfigLiveEndpointMigrationAndLocalSettings(t *testing.T) {
+	probeLoopback(t)
+
+	// Start two SafeSocket Cap'n Proto receivers (srv1 initial, srv2 failover)
+	startCapnpReceiver := func(srvName string) (safesocket.ServerSocket, string, string, chan string) {
+		srv, err := safesocket.CreateServerWithConfig("auto-hello:"+srvName, "127.0.0.1:0", safesocket.SocketConfig{
+			TLSMode:         "auto",
+			ShutdownTimeout: 500 * time.Millisecond,
+		}, true)
+		if err != nil {
+			t.Fatalf("CreateServerWithConfig %s failed: %v", srvName, err)
+		}
+		addr, err := srv.GetAddr()
+		if err != nil {
+			t.Fatalf("GetAddr %s failed: %v", srvName, err)
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			t.Fatalf("SplitHostPort %s failed: %v", srvName, err)
+		}
+		msgCh := make(chan string, 64)
+		go func() {
+			for {
+				conn, aErr := srv.Accept()
+				if aErr != nil {
+					return
+				}
+				go func(c interface {
+					ReadMessage() ([]byte, error)
+					Close() error
+				}) {
+					defer func() { _ = c.Close() }()
+					for {
+						raw, rErr := c.ReadMessage()
+						if rErr != nil {
+							return
+						}
+						msg, uErr := capnp.UnmarshalPacked(raw)
+						if uErr != nil {
+							continue
+						}
+						rec, rErr := capnp_logger.ReadRootLoggerMsg(msg)
+						if rErr != nil {
+							continue
+						}
+						if txt, err := rec.Message_(); err == nil {
+							select {
+							case msgCh <- txt:
+							default:
+							}
+						}
+					}
+				}(conn)
+			}
+		}()
+		return srv, host, port, msgCh
+	}
+
+	srv1, host1, port1, ch1 := startCapnpReceiver("log-srv-1")
+	srv2, host2, port2, ch2 := startCapnpReceiver("log-srv-2")
+	defer func() { _ = srv2.Close() }()
+
+	customLogDir := filepath.Join(t.TempDir(), "custom-local-logs")
+	configData := core.NewConfigWithCapabilities(map[string]interface{}{
+		"log_server": map[string]interface{}{
+			"ip":   host1,
+			"port": port1,
+		},
+	})
+	configData.Common = core.CommonConfig{Name: "migrate-svc", PublicIP: host1}
+	configData.Local = map[string]interface{}{
+		"migrate_svc": map[string]interface{}{
+			"log_dir":              customLogDir,
+			"log_max_bytes":        "4096",
+			"log_drain_timeout_ms": "500",
+		},
+	}
+	ac := &toolbox_config.AppConfig{
+		Config:   &distributed_config.Config{Config: configData},
+		Local:    configData.Local,
+		Resolver: toolbox_connectivity.NewResolver(),
+	}
+
+	logger := BuildLogger(ProfileSpec{
+		Name:         "migrate-svc",
+		ProfileLabel: "MigrateTest",
+		AppConfig:    ac,
+		Level:        models.LevelInfo,
+		File:         FileSpec{Enabled: true},
+		Network: NetworkSpec{
+			Enabled:     true,
+			AsyncBuffer: 128,
+			Strategy:    NetworkStrategyPerformance,
+		},
+	})
+	defer logger.Close()
+
+	// 1. Verify initial delivery to srv1 and custom local.<svc>.log_dir persistence
+	logger.Info("before-migration-record")
+	select {
+	case got := <-ch1:
+		if got != "before-migration-record" {
+			t.Fatalf("expected 'before-migration-record' on srv1, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial log frame on srv1")
+	}
+
+	expectedFile := filepath.Join(customLogDir, "migrate-svc.log")
+	if raw, err := os.ReadFile(expectedFile); err != nil || !strings.Contains(string(raw), "before-migration-record") {
+		t.Fatalf("expected log file at %s containing initial record, err=%v content=%q", expectedFile, err, string(raw))
+	}
+
+	// 2. Shut down srv1 and publish srv2 endpoint via LiveConfig without restarting logger
+	_ = srv1.Close()
+	_, err := ac.Config.SetLocalOnly(map[string]map[string]string{
+		"log_server": {
+			"ip":   host2,
+			"port": port2,
+		},
+	})
+	if err != nil {
+		t.Fatalf("SetLocalOnly failed: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	migrated := false
+	for time.Now().Before(deadline) && !migrated {
+		logger.Info("after-migration-record")
+		select {
+		case got := <-ch2:
+			if got == "after-migration-record" {
+				migrated = true
+			}
+		case <-time.After(80 * time.Millisecond):
+		}
+	}
+	if !migrated {
+		t.Fatal("expected liveCapWriter to migrate logger endpoint to srv2 via LiveConfig")
+	}
+}
+
+func generateTestMTLSFiles(t *testing.T, dir, serverCN, clientCN string) (caFile, srvCert, srvKey, cliCert, cliKey string) {
+	t.Helper()
+	writePEM := func(path, blockType string, der []byte) {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatalf("open %s: %v", path, err)
+		}
+		defer f.Close()
+		if err := pem.Encode(f, &pem.Block{Type: blockType, Bytes: der}); err != nil {
+			t.Fatalf("pem encode %s: %v", path, err)
+		}
+	}
+
+	caKeyObj, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("gen CA key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "bastien-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKeyObj.PublicKey, caKeyObj)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCertObj, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	caFile = filepath.Join(dir, "ca.crt")
+	writePEM(caFile, "CERTIFICATE", caDER)
+
+	issueLeaf := func(cn, prefix string, serial int64) (string, string) {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("gen key %s: %v", cn, err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			DNSNames:     []string{"localhost"},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCertObj, &k.PublicKey, caKeyObj)
+		if err != nil {
+			t.Fatalf("create cert %s: %v", cn, err)
+		}
+		keyDER, err := x509.MarshalECPrivateKey(k)
+		if err != nil {
+			t.Fatalf("marshal key %s: %v", cn, err)
+		}
+		cPath := filepath.Join(dir, prefix+".crt")
+		kPath := filepath.Join(dir, prefix+".key")
+		writePEM(cPath, "CERTIFICATE", der)
+		writePEM(kPath, "EC PRIVATE KEY", keyDER)
+		return cPath, kPath
+	}
+
+	srvCert, srvKey = issueLeaf(serverCN, "server", 2)
+	cliCert, cliKey = issueLeaf(clientCN, "client", 3)
+	return caFile, srvCert, srvKey, cliCert, cliKey
+}
+
+func TestBuildLogger_StrictTLSModePropagatesLocalCerts(t *testing.T) {
+	probeLoopback(t)
+	certDir := t.TempDir()
+	caFile, srvCert, srvKey, cliCert, cliKey := generateTestMTLSFiles(t, certDir, "log-server", "strict-client")
+
+	verifyClient := true
+	srv, err := safesocket.CreateServerWithConfig("auto-hello:log-server", "127.0.0.1:0", safesocket.SocketConfig{
+		TLSMode:                 "strict",
+		CAFile:                  caFile,
+		CertFile:                srvCert,
+		KeyFile:                 srvKey,
+		VerifyClient:            &verifyClient,
+		RequireVerifiedIdentity: true,
+		ShutdownTimeout:         500 * time.Millisecond,
+	}, true)
+	if err != nil {
+		t.Fatalf("strict mTLS server setup failed: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	addr, err := srv.GetAddr()
+	if err != nil {
+		t.Fatalf("GetAddr failed: %v", err)
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("SplitHostPort failed: %v", err)
+	}
+
+	var received atomic.Int32
+	gotMsgCh := make(chan string, 4)
+	go func() {
+		conn, aErr := srv.Accept()
+		if aErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		raw, rErr := conn.ReadMessage()
+		if rErr != nil {
+			return
+		}
+		msg, uErr := capnp.UnmarshalPacked(raw)
+		if uErr != nil {
+			return
+		}
+		rec, rErr := capnp_logger.ReadRootLoggerMsg(msg)
+		if rErr != nil {
+			return
+		}
+		if txt, err := rec.Message_(); err == nil {
+			received.Add(1)
+			gotMsgCh <- txt
+		}
+	}()
+
+	configData := core.NewConfigWithCapabilities(map[string]interface{}{
+		"log_server": map[string]interface{}{
+			"ip":   host,
+			"port": port,
+		},
+	})
+	configData.Common = core.CommonConfig{
+		Name:     "strict-client",
+		PublicIP: host,
+		TLSMode:  "strict",
+	}
+	configData.Local = map[string]interface{}{
+		"strict_client": map[string]interface{}{
+			"tls": map[string]interface{}{
+				"ca_file":   caFile,
+				"cert_file": cliCert,
+				"key_file":  cliKey,
+			},
+		},
+	}
+	ac := &toolbox_config.AppConfig{
+		Config:   &distributed_config.Config{Config: configData},
+		Local:    configData.Local,
+		Resolver: toolbox_connectivity.NewResolver(),
+	}
+
+	logger := BuildLogger(ProfileSpec{
+		Name:         "strict-client",
+		ProfileLabel: "StrictMTLS",
+		AppConfig:    ac,
+		Level:        models.LevelInfo,
+		Network: NetworkSpec{
+			Enabled:     true,
+			AsyncBuffer: 64,
+			Strategy:    NetworkStrategyPerformance,
+		},
+	})
+	defer logger.Close()
+
+	logger.Info("strict-mtls-verified-frame")
+	select {
+	case txt := <-gotMsgCh:
+		if txt != "strict-mtls-verified-frame" {
+			t.Fatalf("expected 'strict-mtls-verified-frame', got %q", txt)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for mTLS Cap'n Proto frame (received=%d)", received.Load())
 	}
 }

@@ -21,6 +21,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/Bastien-Antigravity/flexible-logger/src/error_handler"
 )
 
 var _ io.WriteCloser = (*RollingFileWriter)(nil)
@@ -96,7 +98,7 @@ func (w *RollingFileWriter) Write(p []byte) (int, error) {
 	writeLen := int64(len(p))
 	if w.curSize+writeLen > w.maxBytes && w.curSize > 0 {
 		if err := w.rotate(); err != nil {
-			fmt.Fprintf(os.Stderr, "RollingFileWriter: rotation failed: %v\n", err)
+			error_handler.ReportInternalError("RollingFileWriter", "rotate", err, w.filePath)
 		}
 	}
 

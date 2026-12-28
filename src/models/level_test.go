@@ -58,3 +58,39 @@ func TestParseLevel(t *testing.T) {
 		}
 	}
 }
+
+func TestParseLevelStrict(t *testing.T) {
+	valid := []struct {
+		input string
+		want  Level
+	}{
+		{"NOTSET", LevelNotSet},
+		{" debug ", LevelDebug},
+		{"STREAM", LevelStream},
+		{"INFO", LevelInfo},
+		{"logon", LevelLogon},
+		{"LOGOUT", LevelLogout},
+		{"TRADE", LevelTrade},
+		{"SCHEDULE", LevelSchedule},
+		{"REPORT", LevelReport},
+		{"WARNING", LevelWarning},
+		{"ERROR", LevelError},
+		{"CRITICAL", LevelCritical},
+	}
+
+	for _, tc := range valid {
+		got, err := ParseLevelStrict(tc.input)
+		if err != nil {
+			t.Errorf("ParseLevelStrict(%q) unexpected error: %v", tc.input, err)
+		}
+		if got != tc.want {
+			t.Errorf("ParseLevelStrict(%q) = %v, want %v", tc.input, got, tc.want)
+		}
+	}
+
+	for _, bad := range []string{"", "WARN", "CRIT", "FATAL", "TRACE", "PANIC", "UNKNOWN"} {
+		if _, err := ParseLevelStrict(bad); err == nil {
+			t.Errorf("ParseLevelStrict(%q) expected error for non-canonical level, got nil", bad)
+		}
+	}
+}

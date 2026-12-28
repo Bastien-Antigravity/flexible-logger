@@ -13,31 +13,33 @@ tags:
 # AGENTS.md: flexible-logger
 
 ## Service Mission & Architecture Role
-`flexible-logger` provides extensible logging adapters and formatting engines for the ecosystem, serving as a flexible sink provider for `universal-logger` and standalone components.
+`flexible-logger` is the Tier-2 pure-Go structured logging engine for the Bastien-Antigravity ecosystem, providing canonical 12-level severity constants, pooled `LogEntry` dispatch, lock-free asynchronous sinks, wire serializers (8-column Text, JSONL, SSoT Cap'n Proto), independent notifiers, and declarative profile assembly for `universal-logger`, foundation libraries, and standalone Go components.
 
-- **Ecosystem Role**: Logging subsystem and adapter layer.
-- **Interfaces**: Compatible with `universal-logger` `Logger` standard.
+- **Ecosystem Role**: Tier-2 Pure-Go Logging Engine & Canonical Level Source of Truth.
+- **Separation of Concerns**:
+  - Owns `Level` (`0..11`), `LogEntry` pooling, `LogEngine`, `Sink`s, `Serializer`s, `Notifier`s, and `ProfileSpec` assembly.
+  - Does **not** own key-value contextual `Metadata` maps or CGO FFI bindings (owned by `universal-logger`), nor CLI flag parsing / `conn_manager` / `AppConfig` / platform `.capnp` schemas (owned by `microservice-toolbox`).
+- **Interfaces**: Directly satisfies `safe-socket.Logger`, `distributed-config.Logger`, `microservice-toolbox/go/pkg/logger.Logger`, and `universal-logger` with zero adapters.
 - **Configuration Link**: `standalone.yaml -> ../docker-deployment/modes/local/config/native.yaml`
 
 ## Key Build & Test Commands
 ```bash
-# Run unit tests
-go test -v ./...
+# Standalone vet, build & race-checked unit/integration suite (matches CI)
+make verify-standalone
 
-# Run race condition checks
-go test -race ./...
+# Workspace race tests
+make test
 
-# Build CLI demo / benchmark
-go build -o bin/flexible-logger ./cmd/flexible-logger
+# Hot-path benchmarks (-benchmem)
+make bench
 ```
 
 ## AI Development & Integration Guidelines
-1. **Interface Compliance**: Ensure logger structs fulfill the ecosystem `Logger` contract (`Debug`, `Info`, `Warning`, `Error`, `Critical`).
-2. **Never Crash Host in Logger**: Never call `os.Exit(1)` inside logger constructors or sinks. Logging failures must fail gracefully to `os.Stderr` and fallback to local sinks.
-3. **No Unbuffered File Leaks**: Always flush sinks on shutdown and close handlers properly.
-4. **Rust Log-Server Format Parity**: `TextSerializer` must strictly adhere to the fixed-width 8-column layout (`timestamp`, `hostname`, `logger`, `level`, `filename`, `func`, `line`, `msg`, `[metadata: ...]`).
-5. **Sink Reference Counting Contract**: In custom sinks, every `LogEntry` consumed must call `entry.Release()`. Async or fan-out sinks must retain references via `entry.Retain()`.
-6. **Header Ritual**: All Go source files MUST begin with the Triple-Block header (`ESSENTIAL PROCESS`, `DATA FLOW`, `KEY PARAMETERS`).
-7. **Section Dividers**: Use `// -----------------------------------------------------------------------------` between exported methods.
-8. **Canonical Platform Schemas SSoT**: Cap'n Proto wire schemas (`logger.capnp`, `notifier.capnp`) MUST be consumed from `microservice-toolbox/go/pkg/schemas/{logger,notifier}` (`schemas/platform/`). Never duplicate `logger.capnp` or `notifier.capnp` locally or import legacy `flexible-logger/src/schemas/capnp` paths.
-9. **Throttled Buffer-Drop Alerting Invariant**: When async buffers saturate (`AsyncSink`, `RemoteNotifier`, `LocalNotifier`), dropped entries must release ownership (`entry.Release()`), increment atomic drop counters (`DroppedCount()`), and emit any buffer-drop alerts or stderr warnings in a **throttled** manner so burst saturation never floods downstream `notif-server` queues or terminal output.
+1. **Interface Compliance**: Ensure logger structs fulfill the canonical 11-active-level Printf-style contract (`Debug`, `Stream`, `Info`, `Logon`, `Logout`, `Trade`, `Schedule`, `Report`, `Warning`, `Error`, `Critical`) with zero `AddMetadata` leakage.
+2. **Never Crash Host in Logger**: Never call `os.Exit(1)` or raw `fmt.Fprintf(os.Stderr, ...)` inside logger constructors, builders, or sinks. Route all internal diagnostics through canonical 8-column `src/error_handler` helpers (`ReportInternalWarning`, `ReportTransientReconnectWarning`, `ReportInternalError`, `ReportInternalCritical`).
+3. **Lock-Free Hot Paths & Pool Ownership**: Keep `AsyncSink.Write`, `RemoteNotifier.Notify`, `LogEngine` level/sampling/0-arg formatting, and `liveCapWriter` happy-path writes mutex-free. Every `Sink.Write` MUST consume one `LogEntry` reference via `entry.Release()` on all paths; fan-out or async handoff MUST call `entry.Retain()` beforehand. Always `defer msg.Release()` on `capnp.SingleSegment(nil)` messages.
+4. **Rust Log-Server & Watchdog Shipper Format Parity**: `TextSerializer` must strictly preserve the fixed-width 8-column layout (`ts[0:33]`, `host[34:46]`, `logger[47:69]`, `level[70:80]`, `file[81:101]`, `func[102:127]`, `line[128:134]`, `msg[135:]`, `[metadata: ...]`) with single-buffer allocation and UTF-8 rune alignment.
+5. **AppConfig-First Dynamism & Mechanical Gate (`FLEXIBLE_LOGGER_ENV_OR_FALLBACK_LEAK`)**: Bind `conn_manager` to transport-scoped `AppConfig` (`local.<svc>.tls` + `common.tls_mode` + `LiveConfig` endpoint refresh via `liveCapWriter`). Resolve log paths via `helpers.ResolveLogPath` delegating base-dir discovery to `microservice-toolbox/go/pkg/utils.GetBaseDir()`. Never read `DOCKER_ENV`, `STRICT_LOGGER`, `CONTAINER`, `BASTIEN_TLS_*`, or hardcode `/var/log/fleet`, `127.0.0.1`, or `"application"` fallbacks (only `LOG_DIR` in `src/helpers/paths.go` is permitted).
+6. **Canonical Platform Schemas SSoT**: Consume `logger.capnp` and `notifier.capnp` exclusively from `microservice-toolbox/go/pkg/schemas/{logger,notifier}`. Never duplicate schemas locally.
+7. **Throttled Buffer-Drop Alerting Invariant**: Saturated async buffers drop newest entries (`entry.Release()`, `DroppedCount()`), emit canonical `WARNING` via `error_handler.ReportInternalWarning` (never `ERROR`), and dispatch rate-throttled `#telegram` alerts via `dropNotifier`.
+8. **Header Ritual & Dividers**: All Go source files MUST begin with the Triple-Block header (`ESSENTIAL PROCESS`, `DATA FLOW`, `KEY PARAMETERS`), follow 4-block imports, and separate exported functions/methods with 77-dash dividers (`// -----------------------------------------------------------------------------`).

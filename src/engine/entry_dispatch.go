@@ -1,12 +1,14 @@
 // -----------------------------------------------------------------------------
 // ESSENTIAL PROCESS:
-// Handles LogEntry pool acquisition, caller stack introspection, sampling,
-// sink write error filtering, and warning/error notifier dispatch for LogEngine.
+// Handles LogEntry pool acquisition, caller stack introspection, lock-free
+// sampling, zero-alloc 0-arg/"%s" message formatting, structured sink write
+// error filtering, and warning/error/critical notifier dispatch for LogEngine.
 //
 // DATA FLOW:
-// 1. Evaluates level threshold and statistical sampling ratio.
-// 2. Acquires a pooled LogEntry and populates process and runtime caller metadata.
-// 3. Dispatches the populated entry to the configured Sink and optional Notifier.
+// 1. Evaluates atomic level threshold and lock-free math/rand/v2 sampling ratio.
+// 2. Formats message via zero-alloc fast-path for 0-arg and "%s" calls.
+// 3. Acquires a pooled LogEntry and populates process and runtime caller metadata.
+// 4. Dispatches entry to configured Sink and optional Notifier.
 //
 // KEY PARAMETERS:
 // - level: Canonical log level evaluated against LogEngine threshold and sampling.
@@ -18,11 +20,10 @@ package engine
 import (
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"path/filepath"
 	"runtime"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Bastien-Antigravity/flexible-logger/src/error_handler"
@@ -41,6 +42,20 @@ func (l *LogEngine) getProcessIDStr() string {
 		return strconv.Itoa(l.ProcessID)
 	}
 	return "0"
+}
+
+// -----------------------------------------------------------------------------
+
+func formatLogMessage(format string, args ...any) string {
+	if len(args) == 0 {
+		return format
+	}
+	if len(args) == 1 && format == "%s" {
+		if s, ok := args[0].(string); ok {
+			return s
+		}
+	}
+	return fmt.Sprintf(format, args...)
 }
 
 // -----------------------------------------------------------------------------
@@ -80,20 +95,22 @@ func (l *LogEngine) getEntry(level models.Level, msg string) *models.LogEntry {
 // -----------------------------------------------------------------------------
 
 func isOnlyBufferFullErr(err error) bool {
-	if errors.Is(err, sink.ErrBufferFull) {
-		return true
-	}
-	const prefix = "multisink write errors: "
-	msg := err.Error()
-	if !strings.HasPrefix(msg, prefix) {
+	if err == nil {
 		return false
 	}
-	for _, part := range strings.Split(strings.TrimPrefix(msg, prefix), "; ") {
-		if part != sink.ErrBufferFull.Error() {
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		children := multi.Unwrap()
+		if len(children) == 0 {
 			return false
 		}
+		for _, child := range children {
+			if !isOnlyBufferFullErr(child) {
+				return false
+			}
+		}
+		return true
 	}
-	return true
+	return errors.Is(err, sink.ErrBufferFull)
 }
 
 // -----------------------------------------------------------------------------
@@ -110,7 +127,7 @@ func (l *LogEngine) dispatchEntry(e *models.LogEntry, level models.Level, msg st
 		}
 		if err := l.Notifier.Notify(n); err != nil {
 			switch {
-			case errors.Is(err, notifier.ErrNoLocalQueue) || err.Error() == notifier.ErrNoLocalQueue.Error():
+			case errors.Is(err, notifier.ErrNoLocalQueue):
 				// Expected when local queue has not been bound yet
 			case errors.Is(err, notifier.ErrNotifierBufferFull):
 				error_handler.ReportTransientReconnectWarning(l.Name, "notifier.BufferOverflow", err, 10*time.Second)
@@ -135,7 +152,7 @@ func (l *LogEngine) logInternal(level models.Level, format string, args ...any) 
 		}
 	}
 
-	msg := fmt.Sprintf(format, args...)
+	msg := formatLogMessage(format, args...)
 	e := l.getEntry(level, msg)
 	l.dispatchEntry(e, level, msg)
 }

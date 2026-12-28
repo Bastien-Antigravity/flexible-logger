@@ -240,3 +240,115 @@ func BenchmarkCapnpSerializer(b *testing.B) {
 		}
 	}
 }
+
+func TestTextSerializer_WatchdogColumnAlignmentAndUTF8Truncation(t *testing.T) {
+	s := NewTextSerializer()
+	entry := &models.LogEntry{
+		Timestamp:    time.Date(2026, 12, 28, 12, 34, 56, 789000000, time.UTC),
+		Level:        models.LevelError,
+		Hostname:     "gateway-01",
+		LoggerName:   "order-router",
+		Filename:     "router.go",
+		FunctionName: "Dispatch",
+		LineNumber:   "128",
+		Message:      "failure\rdetail",
+		ProcessID:    "4242",
+		StackTrace:   "frame1\nframe2",
+	}
+
+	data, err := s.Serialize(entry)
+	if err != nil {
+		t.Fatalf("Serialize failed: %v", err)
+	}
+	line := strings.TrimSuffix(string(data), "\n")
+	if len(line) < 135 {
+		t.Fatalf("expected fixed-width line >= 135 bytes, got %d: %q", len(line), line)
+	}
+
+	// Verify exact watchdog-agent/src/shipper/parser.go fixed-width column offsets
+	if got := strings.TrimSpace(line[0:33]); got != "2026-12-28T12:34:56.789000000Z" {
+		t.Errorf("ts[0:33] = %q", got)
+	}
+	if got := strings.TrimSpace(line[34:46]); got != "gateway-01" {
+		t.Errorf("host[34:46] = %q", got)
+	}
+	if got := strings.TrimSpace(line[47:69]); got != "order-router" {
+		t.Errorf("logger[47:69] = %q", got)
+	}
+	if got := strings.TrimSpace(line[70:80]); got != "ERROR" {
+		t.Errorf("level[70:80] = %q", got)
+	}
+	if got := strings.TrimSpace(line[81:101]); got != "router.go" {
+		t.Errorf("file[81:101] = %q", got)
+	}
+	if got := strings.TrimSpace(line[102:127]); got != "Dispatch" {
+		t.Errorf("func[102:127] = %q", got)
+	}
+	if got := strings.TrimSpace(line[128:134]); got != "128" {
+		t.Errorf("line[128:134] = %q", got)
+	}
+	if got := line[135:]; got != "failure detail [metadata: pid=4242 stack=frame1 | frame2]" {
+		t.Errorf("msg[135:] = %q", got)
+	}
+
+	// Verify multi-byte UTF-8 rune truncation & padding does not split UTF-8 code points
+	utf8Entry := &models.LogEntry{
+		Timestamp:  time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC),
+		Level:      models.LevelWarning,
+		Hostname:   "hôte-αβγδεζηθικ",
+		LoggerName: "log-é",
+		Message:    "utf8 ok",
+	}
+	utf8Data, err := s.Serialize(utf8Entry)
+	if err != nil {
+		t.Fatalf("UTF-8 Serialize failed: %v", err)
+	}
+	utf8Line := string(utf8Data)
+	if !strings.Contains(utf8Line, "hôte-αβγδεζη ") {
+		t.Errorf("expected 12-rune UTF-8 truncation 'hôte-αβγδεζη ', got: %q", utf8Line)
+	}
+	if !strings.Contains(utf8Line, "log-é                 ") {
+		t.Errorf("expected 22-rune UTF-8 padded logger name, got: %q", utf8Line)
+	}
+}
+
+func TestCapnpSerializer_LargePayloadOver64KBAndEmptyFields(t *testing.T) {
+	s := NewCapnpSerializer()
+	largeMsg := strings.Repeat("A", 131072) // 128 KB (> 64 KB)
+
+	for iter := 0; iter < 4; iter++ {
+		entry := &models.LogEntry{
+			Timestamp:  time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC),
+			Level:      models.LevelTrade,
+			Hostname:   "node-large",
+			LoggerName: "matcher",
+			Message:    largeMsg,
+		}
+		data, err := s.Serialize(entry)
+		if err != nil {
+			t.Fatalf("iter %d: Serialize large payload failed: %v", iter, err)
+		}
+
+		msg, err := capnp.UnmarshalPacked(data)
+		if err != nil {
+			t.Fatalf("iter %d: UnmarshalPacked failed: %v", iter, err)
+		}
+		rec, err := logger_schema.ReadRootLoggerMsg(msg)
+		if err != nil {
+			t.Fatalf("iter %d: ReadRootLoggerMsg failed: %v", iter, err)
+		}
+		gotMsg, err := rec.Message_()
+		if err != nil {
+			t.Fatalf("iter %d: Message_() failed: %v", iter, err)
+		}
+		if len(gotMsg) != len(largeMsg) || gotMsg != largeMsg {
+			t.Fatalf("iter %d: large payload mismatch (got len=%d, want %d)", iter, len(gotMsg), len(largeMsg))
+		}
+		if rec.HasModule() || rec.HasStackTrace() || rec.HasThreadId() {
+			t.Fatalf("iter %d: expected empty optional fields to be elided (null text pointers)", iter)
+		}
+		if mod, err := rec.Module(); err != nil || mod != "" {
+			t.Fatalf("iter %d: expected empty Module decode to '', got (%q, %v)", iter, mod, err)
+		}
+	}
+}

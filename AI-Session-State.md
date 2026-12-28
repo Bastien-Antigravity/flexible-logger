@@ -11,18 +11,15 @@ tags:
 
 # AI Session State: flexible-logger
 
-Mission-ID: MISSION-AUTONOMOUS-001
-Trace-ID: TRACE-AUTONOMOUS-001
-Status: Active / Ready
+Mission-ID: MISSION-RC-HARDENING-FLEXIBLE-LOGGER-2026-12-28
+Trace-ID: TRACE-RC-FLEXIBLE-LOGGER-001
+Status: Release Candidate Verified
 
-## Wave 4: SoC Architecture Restructuring (2026-12-06)
-- **Log Engine Dispatch Split (`src/engine/`)**: Split `log_engine.go` (329L) into `log_engine.go` (`LogEngine` lifecycle, level/sampling atomics, canonical level methods) and `entry_dispatch.go` (`EntryPool` acquisition, caller introspection, buffer-full error filter, sink/notifier dispatch) with zero public API changes and all 58 Go tests preserved.
-
----
-
-## 2026-12-06 — Hybrid Distributed Security Phase 3 (`auto-hello` Logger & Notifier Wiring)
-- Switched all network logger profiles (`src/profiles/{standard,audit,cloud_native,high_perf,no_lock}.go`) and `src/notifier/remote_notifier.go` from `"tcp-hello:<name>"` to `"auto-hello:<name>"`, and verified `go test -race ./...` + `validate-compliance flexible-logger --strict-imports --strict-lean` (`ALL CLEAR`, 0 removed tests).
+## 2026-12-28 — Release-Candidate Hardening (`ADR-007`, `FEAT-007`, `FEAT-008`)
+- **Code Simplification & SoC**: Pruned 4 scratch `cmd/*` CLIs, `src/test_utils/mock_server.go`, `.dockerignore`, and unused `GetDefaultLogPath()`; migrated `TestLogServerConnection` & `BenchmarkLogServerThroughput` to `tests/integration_test.go`; delegated base-dir discovery to `microservice-toolbox/go/pkg/utils.GetBaseDir()`.
+- **Foundation `AppConfig` mTLS & `LiveConfig` Failover**: Replaced manual `serverCap` parsing and nil-AppConfig `conn_manager` setup with transport-scoped `AppConfig` (`local.<svc>.tls` + `common.tls_mode`) and zero-overhead `liveCapWriter` dynamic endpoint refresh on reconnect while preserving `auto-hello:<service>`.
+- **Lock-Free Hot Paths & Serializer Benchmarks**: Eliminated all mutexes in `AsyncSink` and `RemoteNotifier` (resolving the `DebloatSentinel` High finding), added 0-arg/`"%s"` zero-alloc formatting fast path + `math/rand/v2` sampling + `MultiSink` `errors.Join`, optimized `TextSerializer` (`5,770 -> 536 ns/op`, `24 -> 1 alloc/op`) and `CapnpSerializer` (`7,454 -> 4,674 ns/op`, `7 -> 4 allocs/op`, `msg.Release()` + empty-field elision).
+- **Canonical Diagnostics & Dynamism Gate**: Standardized all internal stderr messages through canonical 8-column `error_handler` (`WARNING`/`ERROR`/`CRITICAL`), downgraded `AsyncSink.BufferOverflow` to `WARNING`, added `ParseLevelStrict`, added `FLEXIBLE_LOGGER_ENV_OR_FALLBACK_LEAK` in `08-Squad-Agent`, cleaned `.github/workflows/release.yml`, created root `ARCHITECTURE.md` & `TESTING.md`, and added Zone-2 `flexible_logger_dropin_test.go`.
 
 ## 2026-12-07 — Cold-Boot Transient Reconnect Warning Throttling
-- Added `error_handler.ReportTransientReconnectWarning` (10s window, canonical `WARNING` level with suppressed repeat summary) and wired it into `profiles/{common,standard,audit,cloud_native,high_perf,no_lock}.go` and `notifier/remote_notifier.go` to prevent `ModeNonBlocking` cold-boot reconnect storms in `watchdog.log`.
-- Added `TestReportTransientReconnectWarning_ThrottlesBurstsAndEmitsWarningLevel`.
+- Added `error_handler.ReportTransientReconnectWarning` (10s window, canonical `WARNING` level with suppressed repeat summary) and wired it into `profiles/` and `notifier/remote_notifier.go`.

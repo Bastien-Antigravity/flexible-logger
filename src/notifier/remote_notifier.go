@@ -1,23 +1,30 @@
 package notifier
 
 // =============================================================================
-// ESSENTIAL PROCESS: Asynchronous Cap'n Proto notification dispatcher streaming alerts over SafeSocket TCP to notif-server. Failure policy: Drop-Newest + throttled warning on saturation; bounded drain timeout with fast abort on Close().
+// ESSENTIAL PROCESS:
+// Lock-free asynchronous Cap'n Proto notification dispatcher streaming alerts
+// over SafeSocket TCP to notif-server. Failure policy: Drop-Newest + throttled
+// WARNING on saturation; atomic in-flight sender drain + bounded drain timeout
+// with fast abort on Close().
 //
 // DATA FLOW:
-//   1. Queues NotifMessage instances into internal buffered channel.
-//   2. Background worker serializes message using Cap'n Proto NotifierMsg schema.
+//   1. Caller enters lock-free atomic sendState gate and queues NotifMessage.
+//   2. Background worker serializes message using canonical SSoT Cap'n Proto
+//      NotifierMsg schema with pooled arena release.
 //   3. Transmits binary frames over managed SafeSocket connection.
 //
 // KEY PARAMETERS:
-//   - notifChan: Internal channel buffering alert messages.
+//   - notifChan: Bounded channel buffering alert messages.
 //   - connectFn: Connection initializer returning managed io.WriteCloser.
-//   - connReady: Synchronization channel signaling connection initialization.
+//   - sendState: Lock-free atomic counter + closingBit synchronizing Notify/Close.
+//   - conn: Atomic pointer to active io.WriteCloser for lock-free close interruption.
 // =============================================================================
 
 import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +32,7 @@ import (
 	"github.com/Bastien-Antigravity/flexible-logger/src/error_handler"
 	"github.com/Bastien-Antigravity/flexible-logger/src/models"
 
+	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/conn_manager"
 	notifier_schema "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/schemas/notifier"
 
@@ -34,32 +42,34 @@ import (
 // -----------------------------------------------------------------------------
 
 const (
-	defaultNotifBufferSize = 1000
-	defaultNotifDrainWait  = 2 * time.Second
-	defaultNotifStopGrace  = 100 * time.Millisecond
-	minNotifStopGrace      = 20 * time.Millisecond
+	defaultNotifBufferSize  = 1000
+	defaultNotifDrainWait   = 2 * time.Second
+	defaultNotifAlertWindow = 60 * time.Second
+	defaultNotifStopGrace   = 100 * time.Millisecond
+	minNotifStopGrace       = 20 * time.Millisecond
+	notifClosingBit         = uint64(1) << 63
 )
 
-// RemoteNotifier sends notifications to a remote NotifServer.
+// RemoteNotifier sends notifications to a remote NotifServer using lock-free
+// atomic send/shutdown coordination.
 type RemoteNotifier struct {
 	appName           string
 	notifChan         chan *models.NotifMessage
+	sendersDrained    chan struct{}
 	wg                sync.WaitGroup
 	connectFn         func() io.WriteCloser
-	conn              io.WriteCloser // stored reference for clean shutdown
-	connMu            sync.Mutex     // guards conn reference
-	connReady         chan struct{}  // signals that conn has been initialized
+	conn              atomic.Pointer[io.WriteCloser]
+	connReady         chan struct{}
 	closeOnce         sync.Once
 	closeErr          error
-	mu                sync.RWMutex
-	drainTimeout      time.Duration
-	closed            atomic.Bool
+	sendState         atomic.Uint64
+	drainTimeoutNs    atomic.Int64
 	aborted           atomic.Bool
 	droppedCount      atomic.Uint64
 	lastAlertNano     atomic.Int64
 	lastAlertedDrops  atomic.Uint64
 	dropAlertInterval atomic.Int64
-	onDropAlert       func(droppedInWindow uint64, totalDropped uint64)
+	onDropAlert       atomic.Pointer[func(droppedInWindow uint64, totalDropped uint64)]
 }
 
 // -----------------------------------------------------------------------------
@@ -69,16 +79,52 @@ func newRemoteNotifierWithConn(appName string, bufferSize int, connectFn func() 
 		bufferSize = defaultNotifBufferSize
 	}
 	rn := &RemoteNotifier{
-		appName:      appName,
-		notifChan:    make(chan *models.NotifMessage, bufferSize),
-		connectFn:    connectFn,
-		connReady:    make(chan struct{}),
-		drainTimeout: defaultNotifDrainWait,
+		appName:        appName,
+		notifChan:      make(chan *models.NotifMessage, bufferSize),
+		sendersDrained: make(chan struct{}),
+		connectFn:      connectFn,
+		connReady:      make(chan struct{}),
 	}
-	rn.dropAlertInterval.Store(int64(60 * time.Second))
+	rn.drainTimeoutNs.Store(int64(defaultNotifDrainWait))
+	rn.dropAlertInterval.Store(int64(defaultNotifAlertWindow))
 	rn.wg.Add(1)
 	go rn.worker()
 	return rn
+}
+
+// -----------------------------------------------------------------------------
+
+// NewRemoteNotifierWithDialer creates a RemoteNotifier using a custom connection dialer.
+func NewRemoteNotifierWithDialer(appName string, bufferSize int, connectFn func() io.WriteCloser) *RemoteNotifier {
+	return newRemoteNotifierWithConn(appName, bufferSize, connectFn)
+}
+
+// -----------------------------------------------------------------------------
+
+// NewRemoteNotifierFromAppConfig constructs a RemoteNotifier bound to a validated AppConfig,
+// resolving notif_server via GetListenAddr and propagating local TLS/mTLS configuration.
+func NewRemoteNotifierFromAppConfig(ac *toolbox_config.AppConfig, appName string) (*RemoteNotifier, error) {
+	if ac == nil || ac.Config == nil {
+		return nil, errors.New("RemoteNotifier requires non-nil AppConfig")
+	}
+	addr, err := ac.GetListenAddr("notif_server")
+	if err != nil {
+		return nil, fmt.Errorf("resolving notif_server capability: %w", err)
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid notif_server address %q: %w", addr, err)
+	}
+
+	nm := conn_manager.NewNetworkManager(ac, nil).WithPolicy(-1, 100, 2000, 1000, 1.2, 0.1)
+	nm.OnError = func(attempt int, err error, source string, msg string) {
+		error_handler.ReportTransientReconnectWarning("RemoteNotifier", source, err, 10*time.Second)
+	}
+	ep := conn_manager.NewEndpoint(host, port, ac.GetPublicIP(), "auto-hello:"+appName)
+
+	return newRemoteNotifierWithConn(appName, defaultNotifBufferSize, func() io.WriteCloser {
+		return nm.ConnectEndpoint(ep, conn_manager.ModeNonBlocking)
+	}), nil
 }
 
 // -----------------------------------------------------------------------------
@@ -97,11 +143,59 @@ func NewRemoteNotifier(ip, port, publicIP *string, appName string) *RemoteNotifi
 
 // -----------------------------------------------------------------------------
 
+func (rn *RemoteNotifier) enterSend() bool {
+	for {
+		cur := rn.sendState.Load()
+		if cur&notifClosingBit != 0 {
+			return false
+		}
+		if rn.sendState.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (rn *RemoteNotifier) leaveSend() {
+	if rn.sendState.Add(^uint64(0)) == notifClosingBit && rn.sendersDrained != nil {
+		close(rn.sendersDrained)
+	}
+}
+
+func (rn *RemoteNotifier) markClosed() {
+	for {
+		cur := rn.sendState.Load()
+		if cur&notifClosingBit != 0 {
+			return
+		}
+		if rn.sendState.CompareAndSwap(cur, cur|notifClosingBit) {
+			if cur == 0 && rn.sendersDrained != nil {
+				close(rn.sendersDrained)
+			}
+			return
+		}
+	}
+}
+
+func (rn *RemoteNotifier) closeSendAndWait() {
+	rn.markClosed()
+	if rn.sendersDrained != nil {
+		<-rn.sendersDrained
+	}
+}
+
+func (rn *RemoteNotifier) getDrainTimeout() time.Duration {
+	timeout := time.Duration(rn.drainTimeoutNs.Load())
+	if timeout <= 0 {
+		return defaultNotifDrainWait
+	}
+	return timeout
+}
+
+// -----------------------------------------------------------------------------
+
 // SetDrainTimeout overrides the maximum duration Close() waits for queued notifications to drain.
 func (rn *RemoteNotifier) SetDrainTimeout(timeout time.Duration) {
-	rn.mu.Lock()
-	defer rn.mu.Unlock()
-	rn.drainTimeout = timeout
+	rn.drainTimeoutNs.Store(int64(timeout))
 }
 
 // -----------------------------------------------------------------------------
@@ -118,26 +212,26 @@ func (rn *RemoteNotifier) SetDropAlertInterval(interval time.Duration) {
 
 // SetOnDropAlert registers an optional callback invoked at most once per dropAlertInterval when notifications are dropped.
 func (rn *RemoteNotifier) SetOnDropAlert(fn func(droppedInWindow uint64, totalDropped uint64)) {
-	rn.mu.Lock()
-	defer rn.mu.Unlock()
-	rn.onDropAlert = fn
+	if fn == nil {
+		rn.onDropAlert.Store(nil)
+		return
+	}
+	rn.onDropAlert.Store(&fn)
 }
 
 // -----------------------------------------------------------------------------
 
 func (rn *RemoteNotifier) Notify(n *models.NotifMessage) error {
-	rn.mu.RLock()
-	if rn.closed.Load() {
-		rn.mu.RUnlock()
+	if !rn.enterSend() {
 		return ErrNotifierClosed
 	}
 
 	select {
 	case rn.notifChan <- n:
-		rn.mu.RUnlock()
+		rn.leaveSend()
 		return nil
 	default:
-		rn.mu.RUnlock()
+		rn.leaveSend()
 		total := rn.droppedCount.Add(1)
 		rn.maybeTriggerDropAlert(total)
 		return ErrNotifierBufferFull
@@ -148,7 +242,7 @@ func (rn *RemoteNotifier) Notify(n *models.NotifMessage) error {
 
 func (rn *RemoteNotifier) maybeTriggerDropAlert(totalDropped uint64) {
 	interval := rn.dropAlertInterval.Load()
-	now := time.Now().UnixNano()
+	now := time.Now().UTC().UnixNano()
 	last := rn.lastAlertNano.Load()
 
 	if last != 0 && interval > 0 && (now-last) < interval {
@@ -167,10 +261,6 @@ func (rn *RemoteNotifier) maybeTriggerDropAlert(totalDropped uint64) {
 		droppedInWindow = 1
 	}
 
-	rn.mu.RLock()
-	onDrop := rn.onDropAlert
-	rn.mu.RUnlock()
-
 	svc := rn.appName
 	if svc == "" {
 		svc = "RemoteNotifier"
@@ -178,8 +268,8 @@ func (rn *RemoteNotifier) maybeTriggerDropAlert(totalDropped uint64) {
 	errMsg := fmt.Errorf("%d remote notification(s) dropped in window (total dropped: %d)", droppedInWindow, totalDropped)
 	error_handler.ReportTransientReconnectWarning(svc, "RemoteNotifier.BufferOverflow", errMsg, time.Duration(interval))
 
-	if onDrop != nil {
-		onDrop(droppedInWindow, totalDropped)
+	if fnPtr := rn.onDropAlert.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)(droppedInWindow, totalDropped)
 	}
 }
 
@@ -193,27 +283,19 @@ func (rn *RemoteNotifier) DroppedCount() uint64 {
 // -----------------------------------------------------------------------------
 
 func (rn *RemoteNotifier) closeActiveConn() {
-	rn.connMu.Lock()
-	if rn.conn != nil {
-		_ = rn.conn.Close()
-		rn.conn = nil
+	if ptr := rn.conn.Swap(nil); ptr != nil && *ptr != nil {
+		_ = (*ptr).Close()
 	}
-	rn.connMu.Unlock()
 }
 
 // -----------------------------------------------------------------------------
 
 func (rn *RemoteNotifier) Close() error {
 	rn.closeOnce.Do(func() {
-		rn.mu.Lock()
-		rn.closed.Store(true)
+		rn.closeSendAndWait()
 		close(rn.notifChan)
-		timeout := rn.drainTimeout
-		if timeout <= 0 {
-			timeout = defaultNotifDrainWait
-		}
-		rn.mu.Unlock()
 
+		timeout := rn.getDrainTimeout()
 		timer := time.NewTimer(timeout)
 		defer timer.Stop()
 
@@ -278,15 +360,13 @@ func (rn *RemoteNotifier) worker() {
 
 	// Store reference and signal readiness for Close() to use.
 	// This must happen even if conn is nil, to prevent Close() from blocking on <-connReady.
-	rn.connMu.Lock()
-	rn.conn = conn
-	rn.connMu.Unlock()
+	if conn != nil {
+		rn.conn.Store(&conn)
+	}
 	close(rn.connReady)
 
 	if conn == nil {
-		rn.mu.Lock()
-		rn.closed.Store(true)
-		rn.mu.Unlock()
+		rn.markClosed()
 		error_handler.ReportInternalError("RemoteNotifier", "worker.connect", fmt.Errorf("failed to initialize connection"), "")
 		return
 	}
@@ -316,23 +396,21 @@ func (rn *RemoteNotifier) worker() {
 
 // -----------------------------------------------------------------------------
 
-// serialize converts Notification to NotifierMsg Cap'n Proto format.
-// It uses the locally replicated NotifierMsg schema.
+// serialize converts Notification to canonical SSoT NotifierMsg Cap'n Proto format
+// and recycles the single-segment arena via msg.Release().
 func (rn *RemoteNotifier) serialize(n *models.NotifMessage) []byte {
-	// Create a new Cap'n Proto message
 	msg, seg, err := capnp.NewMessage(capnp.SingleSegment(nil))
 	if err != nil {
-		// Should not happen for new message
 		return nil
 	}
+	defer msg.Release()
 
-	// Create Root Struct
 	notifMsg, err := notifier_schema.NewRootNotifierMsg(seg)
 	if err != nil {
 		return nil
 	}
 
-	// Set Fields (only populate non-empty text pointers to minimize Cap'n Proto arena allocations)
+	// Populate only non-empty text pointers to minimize Cap'n Proto arena allocations.
 	if n.Message != "" {
 		_ = notifMsg.SetMessage_(n.Message)
 	}
@@ -343,7 +421,6 @@ func (rn *RemoteNotifier) serialize(n *models.NotifMessage) []byte {
 		_ = notifMsg.SetLevel(n.Level)
 	}
 
-	// Set Tags
 	if len(n.Tags) > 0 {
 		tagList, err := notifMsg.NewTags(int32(len(n.Tags)))
 		if err == nil {
@@ -353,7 +430,6 @@ func (rn *RemoteNotifier) serialize(n *models.NotifMessage) []byte {
 		}
 	}
 
-	// Marshal to bytes
 	data, err := msg.MarshalPacked()
 	if err != nil {
 		return nil

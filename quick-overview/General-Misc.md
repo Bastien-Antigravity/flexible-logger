@@ -12,49 +12,48 @@ tags:
 ---
 # General & Miscellaneous Guidelines
 
-This document contains miscellaneous guidelines, fallback behaviors, and operational integration details for the Flexible Logger library.
+This document contains fallback diagnostic semantics, tag taxonomies, and operational FAQs for the Flexible Logger library.
 
 ---
 
 ## 🚨 Internal Diagnostics & Fallback Logger
 
-To prevent infinite recursive loops (where logging an error with the logger causes another error, which attempts to log again), the library maintains a strict, isolated diagnostic recovery mechanism:
+To prevent infinite recursive loops (where logging an error causes another error inside the logger itself), all internal diagnostics route through an isolated fallback path directly to `os.Stderr`:
 
-### 1. Fallback Path
-*   **Source File**: `src/error_handler/fallback_logger.go`
-*   **Behavior**: If any core logger component encounters a genuine infrastructure failure (e.g., lost network connections, disk write failures, or bad Cap'n Proto framing), the failure is routed away from standard sinks and written directly to **`os.Stderr`**. Expected non-blocking drop conditions (`sink.ErrBufferFull`) and unbound local notification queues are tracked via `DroppedCount()` and throttled drop alerts without flooding `os.Stderr` per message.
-*   **Format**: Emitted as raw, human-readable text prefixed with `[LOGGER-INTERNAL-ERROR]` to ensure visibility without relying on network or file infrastructure.
-
-### 2. Operational Impact
-During high-load testing or staging environment networking failures, keep an eye on standard error output (`os.Stderr`). If a remote server falls behind or sinks encounter errors, diagnostic error notices are routed to standard error to prevent silent data loss.
+### 1. Canonical 8-Column Fallback Path (`src/error_handler/fallback_logger.go`)
+*   Every internal diagnostic is formatted through the shared `TextSerializer` into the exact canonical 8-column layout (UTC nanosecond timestamp, cached `Hostname`, subsystem `LoggerName`, canonical severity level, and `[metadata: pid=... pname=...]`) and written directly to `os.Stderr`.
+*   **`WARNING` (`ReportInternalWarning`, `ReportTransientReconnectWarning`)**: Recoverable anomalies — `AsyncSink.BufferOverflow`, `RemoteNotifier.BufferOverflow`, transient `ModeNonBlocking` reconnects (`10s` CAS throttle window), missing optional `log_server`/`notif_server` capabilities, non-audit file open warnings, and console fallbacks. Because these emit canonical `WARNING` (`9`), `watchdog-agent` does **not** ship them to TimescaleDB as `ERROR` incidents.
+*   **`ERROR` (`ReportInternalError`)**: Genuine internal I/O, rotation, flush, sink write, or close failures (`level 10`).
+*   **`CRITICAL` (`ReportInternalCritical`)**: Unrecoverable audit subsystem failure where both the primary audit file and `os.TempDir()/emergency_audit.log` fail to open (`level 11`).
+*   Expected non-blocking buffer drops (`sink.ErrBufferFull`) and unbound local notification queues (`notifier.ErrNoLocalQueue`) are suppressed from per-message `INTERNAL ERROR` storms and surfaced via `DroppedCount()` and throttled `WARNING` alerts.
 
 ---
 
 ## 🏷️ Ecosystem Tag Taxonomy
 
-All observability documents and log-aggregation filters in the Bastien-Antigravity fleet rely on standard tags to organize indices and telemetry. When writing application configs or integrating the logger:
+All observability documents and log-aggregation filters in the Bastien-Antigravity fleet rely on standard tags:
 
-*   **Service Core Tag**: Always label the service using `#service/flexible-logger`.
-*   **observability Domain**: Standardize under the `#domain/observability` umbrella.
-*   **Ecosystem Tier**: Position all logging pipeline systems under `#zone/3-fleet`.
+*   **Service Core Tag**: `#service/flexible-logger`
+*   **Observability Domain**: `#domain/observability`
+*   **Ecosystem Tier**: `#zone/3-fleet`
 
 ---
 
 ## 🛠️ Frequently Asked Questions (FAQ)
 
-### How do I swap profiles dynamically?
-All operational logger profiles are fully integrated with the `distributed-config` package. By updating the active configuration YAML (e.g., changing the logger profile key to `CloudNative` or `Audit` in the config server), the backend logger adjusts its sink topology on subsequent restarts.
+### How do endpoints update if `log-server` or `notif-server` moves to a new host or port?
+When built with `AppConfig` or `*distributed_config.Config`, network sinks and `RemoteNotifier` wrap `conn_manager.ManagedConnection` in `liveCapWriter`. On any write or reconnect failure, `liveCapWriter` reads the latest address from `AppConfig.GetListenAddr` (backed by lock-free `LiveConfig`) and calls `mc.UpdateEndpoint(host, port)` while preserving `auto-hello:<service>` and mTLS credentials — with zero steady-state overhead and without clobbering `OnLiveConfUpdate`.
 
 ### Can the logger block my application main thread?
-* **Audit Profile**: Yes, by design. The Audit profile enforces synchronous local `fsync` (`SyncOnWrite`) disk writes and blocking network TCP socket delivery (`ModeIndefinite`), waiting for local disk sync and socket write completion before returning (note: remote `log-server` delivery is a one-way TCP stream without per-record server ACKs).
-* **Standard Profile**: Synchronous on local destinations (Console and local File) to avoid local buffer drops, and asynchronous on network log streaming.
-* **CloudNative / HighPerf / Async / Minimal**: Fully asynchronous on the caller path. Application calls push to in-memory buffered channels (`AsyncSink`) and return immediately. If an asynchronous buffer fills to capacity under extreme pressure, entries are dropped according to the non-blocking `DropNewest` policy to prevent application stalls. (Probabilistic sampling is a distinct, configurable feature evaluated at ingestion).
+*   **Audit Profile**: Yes, by design. Enforces synchronous local `fsync` (`SyncOnWrite`) disk writes and blocking `ModeIndefinite` TCP writes (note: remote `log-server` delivery is a one-way stream without per-record application ACKs).
+*   **Standard Profile**: Synchronous on local destinations (Console + local File) and lock-free asynchronous on network streaming.
+*   **CloudNative / HighPerf / Async / Minimal / NotifLogger**: Fully asynchronous on the caller path via lock-free atomic `AsyncSink` buffers (`DropNewest` on saturation).
 
 ### What happens during shutdown if a downstream network sink hangs?
-`AsyncSink.Close()` and `RemoteNotifier.Close()` implement a configurable **bounded drain timeout** (default 2.0s via `SetDrainTimeout`). If downstream writers hang, `Close()` sets an abort flag so remaining queued entries are fast-released without calling closed writers, closes downstream resources, and reports either `ErrDrainTimeoutAborted` (worker confirmed terminated) or `ErrWorkerShutdownStalled` (uninterruptible downstream writer) promptly without hanging shutdown.
+`AsyncSink.Close()` and `RemoteNotifier.Close()` atomically drain active enqueuers, close their channels safely, and enforce a configurable `drainTimeout` (default `2.0s`, tunable via `ProfileSpec.AsyncDrainTimeout` or `local.<svc>.log_drain_timeout_ms`). On timeout, remaining queued entries are fast-aborted and `Close()` returns `ErrDrainTimeoutAborted` (worker exited cleanly) or `ErrWorkerShutdownStalled` (uninterruptible downstream writer) without hanging shutdown.
 
-### How are buffer drops monitored without flooding Telegram or notif-server?
-Drops are counted lock-free via `AsyncSink.DroppedCount() uint64`. Whenever drops occur, an atomic CAS rate-limiter ensures at most **one** warning notification is dispatched every 60 seconds (tagged `telegram`) with the count of drops in that window and cumulative drops.
+### How are buffer drops monitored without flooding Telegram or TimescaleDB?
+Drops increment lock-free `DroppedCount() uint64`. An atomic CAS rate-limiter emits at most **one** canonical `WARNING` to `os.Stderr` and **one** `#telegram` `NotifMessage` per `dropAlertInterval` (default `60s`, tunable via `ProfileSpec.DropAlertInterval` or `local.<svc>.log_drop_alert_sec`) containing the drop count in that window and cumulative drops.
 
-### What happens if the configured audit log directory cannot be created or accessed?
-`NewAuditLogger` catches the filesystem error, prints a loud `[LOGGER-AUDIT-ERROR]` diagnostic to `os.Stderr`, and immediately falls back to writing records to `filepath.Join(os.TempDir(), "emergency_audit.log")`.
+### What happens if the configured audit log directory cannot be opened?
+`NewAuditLogger` emits a canonical `ERROR` diagnostic (`AuditFile.Open`) and immediately falls back to an `fsync`-enabled `filepath.Join(os.TempDir(), "emergency_audit.log")`. If the emergency file also fails to open, it emits a canonical `CRITICAL` diagnostic (`AuditFile.EmergencyFallback`) and falls back to console output without crashing the host process.
