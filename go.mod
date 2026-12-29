@@ -5,7 +5,7 @@ go 1.26.12
 require (
 	capnproto.org/go/capnp/v3 v3.1.0-alpha.2
 	github.com/Bastien-Antigravity/distributed-config v0.0.2-0.20261229081609-6b8a44b53b76
-	github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261229001537-eb2364c4d023
+	github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261229114814-3f91ca79933b
 	github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261229081329-9128ccc48bf3
 )
 
