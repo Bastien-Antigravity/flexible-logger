@@ -1,8 +1,33 @@
+// -----------------------------------------------------------------------------
+// ESSENTIAL PROCESS:
+// Core logging engine coordinating log entry acquisition, dynamic metadata
+// sampling, filtering, and sink dispatch.
+//
+// DATA FLOW:
+// 1. Receives log invocation (Level, format, arguments).
+// 2. Evaluates severity threshold and optional probabilistic sampling.
+// 3. Borrows LogEntry from sync.Pool and enriches with caller metadata.
+// 4. Dispatches entry to configured primary Sink.
+// 5. Triggers Notifier on Warning or Error severity levels.
+//
+// KEY PARAMETERS:
+// - Sink: Destination sink handling log persistence or network routing.
+// - Notifier: Optional alert dispatcher for high-severity events.
+// - Level: Configured minimum logging severity threshold.
+// - SamplingRate: Statistical sampling ratio for non-critical entries.
+// -----------------------------------------------------------------------------
+
 package engine
 
 import (
+	"math"
+	"math/rand/v2"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/Bastien-Antigravity/flexible-logger/src/error_handler"
 	"github.com/Bastien-Antigravity/flexible-logger/src/interfaces"
 	"github.com/Bastien-Antigravity/flexible-logger/src/models"
 )
@@ -17,18 +42,111 @@ type LogEngine struct {
 	Name        string
 	Hostname    string
 	ServiceName string
+
+	// Metadata configuration
+	ProcessID         int
+	ProcessIDStr      string
+	ProcessName       string
+	CollectCallerInfo bool // If true, collect caller info for ALL levels. If false, only for Error/Critical.
+	CallerSkip        int  // Optional offset to skip more frames (for wrapper libraries)
+	SamplingRate      float64
+
+	closeOnce          sync.Once
+	atomicLevel        atomic.Uint32
+	atomicCallerSkip   atomic.Int32
+	callerSkipSet      atomic.Bool
+	atomicSamplingRate atomic.Uint64
+	samplingRateSet    atomic.Bool
+}
+
+// -----------------------------------------------------------------------------
+// SetLevel sets the current log level.
+func (l *LogEngine) SetLevel(level models.Level) {
+	l.atomicLevel.Store(uint32(level) + 1)
+}
+
+// GetLevel returns the current log level.
+func (l *LogEngine) GetLevel() models.Level {
+	if val := l.atomicLevel.Load(); val != 0 {
+		return models.Level(val - 1)
+	}
+	return l.Level
+}
+
+// -----------------------------------------------------------------------------
+// SetCallerSkip sets the number of stack frames to skip.
+func (l *LogEngine) SetCallerSkip(skip int) {
+	l.atomicCallerSkip.Store(int32(skip))
+	l.callerSkipSet.Store(true)
+}
+
+func (l *LogEngine) getCallerSkip() int {
+	if l.callerSkipSet.Load() {
+		return int(l.atomicCallerSkip.Load())
+	}
+	return l.CallerSkip
+}
+
+// -----------------------------------------------------------------------------
+// SetSamplingRate updates the non-critical log sampling rate atomically.
+func (l *LogEngine) SetSamplingRate(rate float64) {
+	l.atomicSamplingRate.Store(math.Float64bits(rate))
+	l.samplingRateSet.Store(true)
+}
+
+func (l *LogEngine) getSamplingRate() float64 {
+	if l.samplingRateSet.Load() {
+		return math.Float64frombits(l.atomicSamplingRate.Load())
+	}
+	return l.SamplingRate
+}
+
+// -----------------------------------------------------------------------------
+// Flush drains buffered entries through the underlying sink without closing the engine.
+func (l *LogEngine) Flush() error {
+	if l.Sink != nil {
+		if flusher, ok := l.Sink.(interfaces.Flusher); ok {
+			return flusher.Flush()
+		}
+	}
+	return nil
 }
 
 // -----------------------------------------------------------------------------
 func (l *LogEngine) Close() {
-	l.Sink.Close()
-	if l.Notifier != nil {
-		l.Notifier.Close()
-	}
+	l.closeOnce.Do(func() {
+		if l.Sink != nil {
+			if err := l.Sink.Close(); err != nil {
+				error_handler.ReportInternalError(l.Name, "sink.Close", err, "")
+			}
+		}
+		if l.Notifier != nil {
+			if err := l.Notifier.Close(); err != nil {
+				error_handler.ReportInternalError(l.Name, "notifier.Close", err, "")
+			}
+		}
+	})
 }
 
 // -----------------------------------------------------------------------------
-func (l *LogEngine) getEntry(level models.Level, msg string) *models.LogEntry {
+func (l *LogEngine) Log(level models.Level, format string, args ...any) {
+	l.logInternal(level, format, args...)
+}
+
+// -----------------------------------------------------------------------------
+func (l *LogEngine) LogWithCaller(level models.Level, msg, file, line, function, module string) {
+	if level < l.GetLevel() {
+		return
+	}
+
+	// Sampling logic
+	rate := l.getSamplingRate()
+	if rate > 0 && rate < 1.0 && level < models.LevelWarning {
+		if rand.Float64() > rate {
+			return
+		}
+	}
+
 	e := models.EntryPool.Get().(*models.LogEntry)
 	e.Reset()
 	e.Timestamp = time.Now().UTC()
@@ -37,32 +155,64 @@ func (l *LogEngine) getEntry(level models.Level, msg string) *models.LogEntry {
 	e.LoggerName = l.Name
 	e.Hostname = l.Hostname
 	e.ServiceName = l.ServiceName
-	return e
+
+	// Static Metadata
+	e.ProcessID = l.getProcessIDStr()
+	e.ProcessName = l.ProcessName
+
+	// Dynamic Metadata from Explicit Caller Arguments
+	if file != "" {
+		e.Filename = filepath.Base(file)
+		e.PathName = file
+	} else {
+		e.Filename = "unknown"
+	}
+	if line != "" {
+		e.LineNumber = line
+	} else {
+		e.LineNumber = "0"
+	}
+	if function != "" {
+		e.FunctionName = function
+	} else {
+		e.FunctionName = "unknown"
+	}
+	e.Module = module
+
+	l.dispatchEntry(e, level, msg)
 }
 
 // -----------------------------------------------------------------------------
-func (l *LogEngine) Log(level models.Level, msg string) {
-	if level < l.Level {
-		return
-	}
-	e := l.getEntry(level, msg)
-	l.Sink.Write(e)
-
-	// Check for Notification triggers
-	// Example strategy: Notify on Warning or above, or specific rules
-	// In govenv this is map-based. Here we do simple level check for demo.
-	if l.Notifier != nil && level >= models.LevelWarning {
-		n := &models.Notification{
-			Message: msg,
-			Tags:    []string{"alert"}, // Default tag
-		}
-		l.Notifier.Notify(n)
-	}
+func (l *LogEngine) Debug(format string, args ...any) {
+	l.logInternal(models.LevelDebug, format, args...)
 }
-
-// -----------------------------------------------------------------------------
-func (l *LogEngine) Debug(msg string)    { l.Log(models.LevelDebug, msg) }
-func (l *LogEngine) Info(msg string)     { l.Log(models.LevelInfo, msg) }
-func (l *LogEngine) Warning(msg string)  { l.Log(models.LevelWarning, msg) }
-func (l *LogEngine) Error(msg string)    { l.Log(models.LevelError, msg) }
-func (l *LogEngine) Critical(msg string) { l.Log(models.LevelCritical, msg) }
+func (l *LogEngine) Info(format string, args ...any) {
+	l.logInternal(models.LevelInfo, format, args...)
+}
+func (l *LogEngine) Stream(format string, args ...any) {
+	l.logInternal(models.LevelStream, format, args...)
+}
+func (l *LogEngine) Logon(format string, args ...any) {
+	l.logInternal(models.LevelLogon, format, args...)
+}
+func (l *LogEngine) Logout(format string, args ...any) {
+	l.logInternal(models.LevelLogout, format, args...)
+}
+func (l *LogEngine) Trade(format string, args ...any) {
+	l.logInternal(models.LevelTrade, format, args...)
+}
+func (l *LogEngine) Schedule(format string, args ...any) {
+	l.logInternal(models.LevelSchedule, format, args...)
+}
+func (l *LogEngine) Report(format string, args ...any) {
+	l.logInternal(models.LevelReport, format, args...)
+}
+func (l *LogEngine) Warning(format string, args ...any) {
+	l.logInternal(models.LevelWarning, format, args...)
+}
+func (l *LogEngine) Error(format string, args ...any) {
+	l.logInternal(models.LevelError, format, args...)
+}
+func (l *LogEngine) Critical(format string, args ...any) {
+	l.logInternal(models.LevelCritical, format, args...)
+}

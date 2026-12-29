@@ -1,16 +1,88 @@
-# Binaries
+# 🌍 Bastien-Antigravity Global GitIgnore Template
+# Purpose: Unified noise-reduction across the fleet.
+
+# --- System Files ---
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini
+
+# --- IDEs & Editors ---
+.vscode/
+!.vscode/settings.json
+!.vscode/launch.json
+!.vscode/tasks.json
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+*~
+.fleet/
+.helix/
+
+# --- Build & Dependency Artifacts ---
+# Rust
+target/
+Cargo.lock
+
+# Go
+vendor/
+go.work
+go.work.sum
+__debug_bin
+*.test
 *.exe
 *.dll
-*.so
 *.dylib
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+.venv
+env/
+venv/
+build/
+dist/
+*.egg-info/
+
+# C++
+build/
 bin/
+obj/
+*.o
+*.a
+*.so
+*.out
 
-# Logs
+# --- Secrets & Config ---
+.env*
+!.env.example
+*.pem
+*.key
+*.cert
+secrets.yaml
+
+# --- Project Specific Noise ---
+zzz_memo
+*.bak
+*.tmp
+temp/
+
+# Chroma DB
+.chroma_db*
+
+# --- Standard Ecosystem Protections ---
 *.log
-
-# Editor
-.vscode/
-.idea/
-
-# Temp
-tmp/
+logs/
+**/logs/
+*.pyc
+.venv/
+.pytest_cache/
+.coverage
+htmlcov/

@@ -1,61 +1,47 @@
 package profiles
 
-import (
-	"fmt"
-	"os"
+// =============================================================================
+// ESSENTIAL PROCESS: High-performance logging profile designed for ultra-low latency via non-blocking asynchronous Cap'n Proto network streaming.
+//
+// DATA FLOW:
+//   1. Connects to central log-server using non-blocking connection mode.
+//   2. Wraps socket in 16,384-capacity AsyncSink with CapnpSerializer.
+//   3. Bypasses disk I/O entirely to deliver maximum throughput.
+//
+// KEY PARAMETERS:
+//   - name: Microservice name.
+//   - config: Distributed configuration provider.
+//   - useLocalNotif: Alert dispatching selector.
+// =============================================================================
 
-	"github.com/Bastien-Antigravity/flexible-logger/src/engine"
-	"github.com/Bastien-Antigravity/flexible-logger/src/factory"
+import (
 	"github.com/Bastien-Antigravity/flexible-logger/src/interfaces"
 	"github.com/Bastien-Antigravity/flexible-logger/src/models"
-	"github.com/Bastien-Antigravity/flexible-logger/src/network_manager"
-	"github.com/Bastien-Antigravity/flexible-logger/src/notifier"
-	"github.com/Bastien-Antigravity/flexible-logger/src/serializers"
-	"github.com/Bastien-Antigravity/flexible-logger/src/sink"
 
 	distributed_config "github.com/Bastien-Antigravity/distributed-config"
 )
 
 // -----------------------------------------------------------------------------
 // NewHighPerfLogger creates a high performance logger with:
-// - Network (Async)
+// - Network (Async Cap'n Proto over SafeSocket TCP, 16384 buffer; falls back to console if unconfigured)
 // - Notif (Async)
-func NewHighPerfLogger(name string, config *distributed_config.Config) interfaces.Logger {
-	// 1. Network (Async)
-	nm := network_manager.NewNetworkManager()
-
-	if config.Capabilities.Logger == nil {
-		fmt.Fprintf(os.Stderr, "HighPerfLogger: Logger configuration missing\n")
-		os.Exit(1)
-	}
-	ipPtr := &config.Capabilities.Logger.IP
-	portPtr := &config.Capabilities.Logger.Port
-
-	// Default public IP (as pointer to handle dynamic update requirement, though static here for now)
-	publicIP := "127.0.0.1"
-
-	conn, err := nm.ConnectWithRetry(ipPtr, portPtr, &publicIP, "tcp")
-	var networkSink interfaces.Sink
-	if err == nil {
-		ns := sink.NewWriterSink(conn, serializers.NewCapnpSerializer())
-		networkSink = sink.NewAsyncSink(ns, 16384) // Larger buffer
-	} else {
-		fmt.Fprintf(os.Stderr, "HighPerfLogger: Failed to connect to log server: %v\n", err)
-		os.Exit(1)
-	}
-
-	// 2. Engine
-	logger := factory.CreateLogEngine(name, models.LevelInfo, networkSink).(*engine.LogEngine)
-
-	// 3. Notifier (Async)
-	if config.Capabilities.Notification == nil {
-		fmt.Fprintf(os.Stderr, "HighPerfLogger: Notification configuration missing\n")
-		os.Exit(1)
-	}
-	notifIpPtr := &config.Capabilities.Notification.IP
-	notifPortPtr := &config.Capabilities.Notification.Port
-
-	logger.Notifier = notifier.NewRemoteNotifier(notifIpPtr, notifPortPtr, &publicIP)
-
-	return logger
+func NewHighPerfLogger(name string, config *distributed_config.Config, useLocalNotif bool) interfaces.Logger {
+	return BuildLogger(ProfileSpec{
+		Name:              name,
+		ProfileLabel:      "HighPerfLogger",
+		Config:            config,
+		Level:             models.LevelInfo,
+		CollectCallerInfo: false,
+		SamplingRate:      1.0,
+		Console: ConsoleSpec{
+			FallbackOnly: true,
+		},
+		Network: NetworkSpec{
+			Enabled:     true,
+			AsyncBuffer: 16384,
+			Strategy:    NetworkStrategyPerformance,
+		},
+		UseLocalNotif:     useLocalNotif,
+		EnableRemoteNotif: true,
+	})
 }

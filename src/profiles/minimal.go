@@ -1,22 +1,37 @@
 package profiles
 
+// =============================================================================
+// ESSENTIAL PROCESS: Minimalist logging profile buffering asynchronous text output to console without file or network overhead.
+//
+// DATA FLOW:
+//   1. Initializes ConsoleSink wrapped in lightweight AsyncSink.
+//   2. Binds LogEngine with Info severity threshold.
+//   3. Provides zero-dependency logger for lightweight CLI tools.
+//
+// KEY PARAMETERS:
+//   - name: CLI or utility identifier.
+//   - useLocalNotif: Alert queue selector.
+// =============================================================================
+
 import (
-	"github.com/Bastien-Antigravity/flexible-logger/src/factory"
 	"github.com/Bastien-Antigravity/flexible-logger/src/interfaces"
 	"github.com/Bastien-Antigravity/flexible-logger/src/models"
-	"github.com/Bastien-Antigravity/flexible-logger/src/sink"
 )
 
 // -----------------------------------------------------------------------------
 // NewMinimalLogger creates a minimal logger with:
-// - Console output (Async)
-func NewMinimalLogger(name string) interfaces.Logger {
-	// 1. Console Sink
-	consoleSink := sink.NewConsoleSink()
-
-	// 2. Async Wrapper
-	// Buffer size can be small for minimal
-	asyncConsole := sink.NewAsyncSink(consoleSink, 1024)
-
-	return factory.CreateLogEngine(name, models.LevelInfo, asyncConsole)
+// - Console output (Async, 1024 buffer)
+func NewMinimalLogger(name string, useLocalNotif bool) interfaces.Logger {
+	return BuildLogger(ProfileSpec{
+		Name:              name,
+		ProfileLabel:      "MinimalLogger",
+		Level:             models.LevelInfo,
+		CollectCallerInfo: false,
+		SamplingRate:      1.0,
+		Console: ConsoleSpec{
+			Enabled:     true,
+			AsyncBuffer: 1024,
+		},
+		UseLocalNotif: useLocalNotif,
+	})
 }
