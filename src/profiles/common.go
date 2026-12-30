@@ -45,14 +45,24 @@ const transientReconnectWarningWindow = 10 * time.Second
 
 // -----------------------------------------------------------------------------
 
+func cloneAppConfigWithLocal(src *toolbox_config.AppConfig, local map[string]interface{}) *toolbox_config.AppConfig {
+	return &toolbox_config.AppConfig{
+		Config:   src.Config,
+		Local:    local,
+		Resolver: src.Resolver,
+		Profile:  src.Profile,
+		Logger:   src.Logger,
+		Args:     src.Args,
+		Version:  src.Version,
+	}
+}
+
 // resolveAppConfig normalizes either an explicit *toolbox_config.AppConfig or a
 // legacy *distributed_config.Config into an AppConfig usable by conn_manager and helpers.
 func resolveAppConfig(ac *toolbox_config.AppConfig, cfg *distributed_config.Config) *toolbox_config.AppConfig {
 	if ac != nil {
 		if ac.Local == nil && ac.Config != nil && ac.Config.Config != nil && len(ac.Config.Local) > 0 {
-			cloned := *ac
-			cloned.Local = ac.Config.Local
-			return &cloned
+			return cloneAppConfigWithLocal(ac, ac.Config.Local)
 		}
 		return ac
 	}
@@ -148,9 +158,7 @@ func scopedAppConfigForTransport(base *toolbox_config.AppConfig, transportID str
 	}
 	localCopy["tls"] = tlsMap
 
-	cloned := *base
-	cloned.Local = localCopy
-	return &cloned
+	return cloneAppConfigWithLocal(base, localCopy)
 }
 
 // -----------------------------------------------------------------------------

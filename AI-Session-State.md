@@ -23,3 +23,6 @@ Status: Release Candidate Verified
 
 ## 2026-12-07 — Cold-Boot Transient Reconnect Warning Throttling
 - Added `error_handler.ReportTransientReconnectWarning` (10s window, canonical `WARNING` level with suppressed repeat summary) and wired it into `profiles/` and `notifier/remote_notifier.go`.
+
+### 2026-12-30 — `microservice-toolbox` RC2 Compatibility (`go vet copylocks` Fix)
+- Replaced shallow struct copies (`*ac` / `*base`) in `src/profiles/common.go` with explicit field-wise `cloneAppConfigWithLocal` so `AppConfig`'s lock-free `atomic.Pointer[ConfigStatus]` is never copied by value under `go vet` (`GOWORK=off go vet && go test -race ./...` green).
